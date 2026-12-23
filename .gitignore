@@ -1,0 +1,34 @@
+# 本地 Python 环境、构建和离线检查产物
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage*
+htmlcov/
+
+# 配置历史、文件锁及未完成的原子替换仅属于本机
+.pickpilot/
+pickpilot-config-v*.json
+config/.config.yaml.*.tmp
+logs/
+exports/
+*.log
+
+# 本地凭据与编辑器临时文件不要进入版本库
+.env
+.env.*
+*.pem
+*.key
+*.pfx
+*.p12
+.idea/
+.vscode/
+*.swp
+*~
+.DS_Store
+Thumbs.db

@@ -1,0 +1,135 @@
+# PickPilot V1.0 项目配置
+# 本文件位于项目根目录下的 config/config.yaml，所有可调参数在此统一维护，随项目一起使用。
+# null 表示尚未定值，不能当作 0、无限制或已获授权。带“例如”的数字只用于解释单位。
+# 只在凭据管理器中保存密钥和密码。这里仅填写凭据别名。
+# 新增参数时必须在同一行添加中文说明，写明用途，并注明适用的单位或取值条件。
+
+runtime:  # 服务运行与后台任务
+  host: null  # API 服务监听地址，个人使用时选择本机回环地址。
+  port: null  # API 服务监听端口，填写可用的 TCP 端口号。
+  worker_concurrency: null  # 同时执行的调研任务数，填正整数。
+  media_concurrency: null  # 同时处理的媒体任务数，填正整数。
+  lease_seconds: null  # 后台任务的执行租约时长，单位为秒。
+  max_retries: null  # 可安全重试的请求最多追加几次尝试，0 表示不重试。
+  cache_ttl_seconds: null  # 普通查询结果可复用的时长，单位为秒。价格单独核对。
+
+model:  # 模型选择及生成参数
+  text: null  # 文本分析与建议生成所用的模型标识，按实际可用型号填写。
+  vision: null  # 图片和视频帧分析所用的视觉模型标识。
+  speech: null  # 音频转写所用的语音识别模型标识。
+  role_overrides: {}  # 按专家角色指定模型，空映射表示沿用对应任务类型的模型。
+  fallback_order: []  # 同能力备用模型的尝试顺序，空列表表示不自动切换。
+  temperature: null  # 生成随机程度，数值范围以所选模型支持的范围为准。
+  max_tokens: null  # 单次回复允许生成的最大 Token 数，填正整数。
+  context_tokens: null  # 单次输入的 Token 预算，须给回复和工具定义预留空间。
+  timeout_seconds: null  # 普通模型调用超时，单位为秒。
+  vision_timeout_seconds: null  # 视觉分析调用超时，单位为秒。
+
+agent:  # Agent 规划、工具与执行限制
+  max_iterations: null  # 每次调研允许的最大规划与执行轮数，填正整数。
+  max_concurrency: null  # 同一轮调研内允许并行的子任务数，填正整数。
+  max_depth: null  # 子任务允许的最大拆分层数，填非负整数。
+  max_tasks: null  # 一次调研累计允许创建的任务数，包含补查任务。
+  timeout_seconds: null  # 整次调研的执行时限，单位为秒。
+  prompt_versions: {}  # 各角色采用的已审核提示模板版本，按角色名填写。
+  skill_versions: {}  # 允许使用的品类技能及其版本，按技能名填写。
+  tool_timeout_seconds: null  # 单次工具执行的超时时长，单位为秒，仍受本轮总时限约束。
+  output_repair_attempts: null  # 结构化输出未通过校验时允许的修复次数，0 表示不自动修复。
+  mcp_services: []  # 允许接入的工具服务标识列表，空列表表示不接入外部工具服务。
+
+sources:  # 数据来源分工，实际可用字段与费用以调用时核实的结果为准。
+  primary:  # 商品和体验信息的主要来源
+    provider: EveryInfra  # 主查询服务商。
+    commerce:  # 商城商品查询
+      platforms: [jd, taobao, pinduoduo]  # 查询范围依次为京东、淘宝和拼多多。
+      useFor: [product_search, listing_details, offers, buyer_reviews]  # 搜索商品、读取详情、查询报价和采集评价。
+    content:  # 内容平台查询
+      platforms: [douyin, xiaohongshu]  # 查询抖音和小红书。
+      useFor: [experience_reports, product_tests, discussions]  # 搜集使用体验、商品实测和相关讨论。
+  comparison:  # 参数、版本及报价的交叉核对
+    provider: Haina  # 交叉核对服务使用海纳。
+    useFor: [specifications, variant_lookup, cross_store_prices, past_deals, review_articles]  # 查询参数、具体版本、跨店价格、历史优惠与评测文章。
+  supplement:  # 仅在关键问题仍缺证据时追加的调查
+    provider: Xmedi  # 补查服务使用极媒。
+    mode: on_demand  # 仅按实际证据缺口发起补查。
+    requireAll:  # 以下条件必须同时满足，程序校验最低要求，缺少任何一项都不能发起补查。
+      - product_variant_confirmed  # 已确认要购买的具体商品版本。
+      - primary_evidence_checked  # 已检查主来源的材料。
+      - decision_relevant_gap  # 缺少的依据可能改变选择。
+      - no_reusable_answer  # 已有资料中没有可复用的答案。
+      - access_allowed  # 本次访问已获许可。
+      - cost_authorized  # 本次查询费用已获授权。
+    platformByNeed:  # 按问题选择对应的补查平台
+      comparative_test_article: zhihu  # 文字横评优先查知乎。
+      test_footage_or_teardown: bilibili  # 实测过程或拆解画面优先查哔哩哔哩。
+    onFailure: preserve_evidence_and_mark_gap  # 查询失败时保留已有证据并标出缺口。
+  analysis:  # 证据整理与购买建议
+    provider: Bailian  # 模型服务使用阿里云百炼。
+    useFor: [evidence_analysis, buying_advice]  # 用于分析证据和生成购买建议。
+    requireEvidenceReferences: true  # 决定性结论必须引用证据，固定为 true。
+
+research:  # 调研深度、取样与时效
+  mode: null  # 默认调研模式，在快速对比和深度调研中选择。
+  timeout: null  # 单次数据源请求的超时时长，单位为秒。
+  provider_concurrency: {}  # 按供应商名称设置并发请求上限，每项填正整数。
+  max_candidates: null  # 一次选购允许同时调查的候选商品数，填正整数。
+  max_reviews: null  # 每款商品最多调查的评价条数，填正整数。
+  review_window_days: null  # 评价采样覆盖的时间范围，单位为天。
+  similarity_threshold: null  # 相似评价的提示阈值，需按实际相似度算法校准。
+  frequent_issue_threshold: null  # 同一类问题触发高频提示所需的最低有效评价条数。
+  max_videos: null  # 每款商品最多分析的视频数量，填非负整数。
+  max_video_seconds: null  # 单个视频允许处理的时长上限，单位为秒。
+  ocr_engine: null  # 读取屏幕文字与商品图片所用的识别引擎标识。
+  frame_interval_seconds: null  # 初次抽帧的间隔，单位为秒，须大于 0。
+  event_window_seconds: null  # 关键动作前后各扩展的时间，单位为秒。
+  price_ttl_seconds: null  # 报价有效时长，单位为秒。活动过期和购买前仍须重新核价。
+  max_supplement_calls: null  # 每轮允许的额外补查次数，0 表示不追加查询。
+
+rag:  # 商品知识库的切分、检索和排序
+  embedding_model: null  # 文档和查询使用的向量模型标识，变更后须检查索引兼容性。
+  rerank_model: null  # 对召回片段重新排序所用的模型标识。
+  chunk_size: null  # 每个文本片段的目标长度，单位为字符，填正整数。
+  chunk_overlap: null  # 相邻片段的重叠字符数，须小于片段长度。
+  top_k: null  # 每次检索最终保留的相关片段数，填正整数。
+  keyword_candidates: null  # 关键词检索进入融合阶段的候选片段数。
+  vector_candidates: null  # 向量检索进入融合阶段的候选片段数。
+  rrf_constant: null  # 根据两路排名合并结果时使用的平滑常数，须为正数。
+  max_rewrites: null  # 单个问题允许改写查询的最大次数，0 表示不改写。
+
+memory:  # 跨选购记忆的使用范围
+  enabled: null  # 是否开放长期偏好功能，true 为开放，false 为关闭。每条偏好仍需用户授权。
+  retention_days: null  # 已授权偏好的最长保留天数，撤销授权时应提前停用。
+
+budget:  # 调研成本控制，填写上限不代表获得付费授权。
+  currency: null  # 统一核算费用的币种代码，例如 CNY。
+  max_cost_per_run: null  # 每轮调研的费用上限，单位为所选币种的主单位，0 表示只允许免费操作。
+  max_cost_per_call: null  # 单次外部调用费用上限，使用同一核算币种。
+  pricing_version: null  # 估算费用所用的已核实价目版本，便于区分估算与实际支出。
+  exchange_rate_source: null  # 跨币种估算使用的汇率来源标识，账本另记实际时间和汇率。
+
+logging:  # 运行日志、调研档案与性能跟踪
+  level: null  # 普通日志的最低记录级别，例如 INFO 或 DEBUG。
+  module_levels: {}  # 按模块指定不同日志级别，空映射表示统一使用普通日志级别。
+  retention_days: null  # 普通运行日志的保留天数。
+  rotation_mb: null  # 单个日志文件触发轮转的大小，单位为 MB。
+  max_total_mb: null  # 本地运行日志的容量上限，单位为 MB。
+  trace_retention_days: null  # 脱敏调研交互档案的保留天数。
+  diagnostic_body_scope: null  # 单次深度诊断允许记录的脱敏正文范围，必须限定在该次授权内。
+  diagnostic_retention_days: null  # 单次深度诊断正文的保留天数，启用诊断仍需单次授权。
+  export_retention_days: null  # 本机导出档案的保留天数。
+  external_tracing: null  # 是否允许外部追踪，须在用户另行授权和完成脱敏后才能发送。
+
+storage:  # 文件和数据库访问设置
+  media_dir: null  # 已获许可的媒体文件存放目录。
+  media_retention_days: null  # 已获许可的媒体资料最长保留天数，不能超过许可期限。
+  log_dir: null  # 本地运行日志目录。
+  export_dir: null  # 调研档案导出目录。
+  history_dir: .pickpilot/history  # 配置快照目录，使用项目内相对路径。历史只保存凭据别名，修改目录后旧版本仍从原位置回滚。
+  db_pool_size: null  # 每个进程的数据库连接池容量，填正整数。
+
+credential_refs:  # 系统凭据管理器中的引用名称，禁止填写密钥、密码或连接串原文。
+  database: null  # 数据库连接凭据别名。
+  everyinfra: null  # EveryInfra 凭据别名。
+  haina: null  # 海纳凭据别名。
+  xmedi: null  # 极媒凭据别名。
+  bailian: null  # 阿里云百炼凭据别名。
