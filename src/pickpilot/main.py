@@ -52,6 +52,27 @@ def _build_parser() -> argparse.ArgumentParser:
         choices=("check", "sql", "upgrade"),
         help="检查连接、导出 SQL 或显式升级到最新结构",
     )
+    trace = commands.add_parser("trace", help="本地调研档案、费用和单轮诊断")
+    trace.set_defaults(action="trace")
+    traces = trace.add_subparsers(dest="operation", required=True)
+    for operation, help_text in (
+        ("show", "查看某轮时间线，可按证据编号反查"),
+        ("export", "导出某轮的脱敏档案"),
+        ("export-case", "按选购编号导出全部版本"),
+        ("costs", "查看实付、预估和待核账"),
+        ("diagnostics", "为后续调用设置单轮诊断范围"),
+    ):
+        entry = traces.add_parser(operation, help=help_text, allow_abbrev=False)
+        entry.add_argument(
+            "identifier", metavar="选购编号" if operation == "export-case" else "调研编号"
+        )
+        if operation == "show":
+            entry.add_argument("--evidence", metavar="证据编号")
+        if operation == "diagnostics":
+            entry.add_argument("--scope", choices=("off", "model", "tool", "both"), required=True)
+            entry.add_argument(
+                "--authorize", action="store_true", help="明确同意本轮采集，仍受配置及来源限制"
+            )
     return parser
 
 
@@ -111,6 +132,10 @@ def main(argv: Sequence[str] | None = None, *, manager: ConfigManager | None = N
             from pickpilot.core.database.cli import database_command
 
             asyncio.run(database_command(args.operation, manager))
+        elif args.action == "trace":
+            from pickpilot.core.observability.cli import trace_command
+
+            asyncio.run(trace_command(args, manager))
         elif args.action == "check":
             _print_check(manager, show_pending=args.pending)
         elif args.action == "reload":

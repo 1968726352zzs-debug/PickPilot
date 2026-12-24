@@ -24,6 +24,7 @@ from .transitions import (
     finish_attempt,
     latest_attempt,
     lock_task,
+    record_task,
     resume_task,
     stop_task_in,
 )
@@ -159,6 +160,7 @@ class TaskQueue:
             for dep in spec.dependencies
         )
         await session.flush()
+        await record_task(session, task, "enqueued", dependencies=tuple(spec.dependencies))
         return task.id
 
     async def get(self, task_id: UUID) -> ResearchTask:
@@ -236,17 +238,18 @@ class TaskQueue:
             task.attempt_count += 1
             task.error_code = None
             attempt_id = uuid4()
-            session.add(
-                TaskAttempt(
-                    id=attempt_id,
-                    task_id=task.id,
-                    number=task.attempt_count,
-                    worker_id=worker_id,
-                    started_at=now,
-                    heartbeat_at=now,
-                    deadline_at=deadline,
-                )
+            attempt = TaskAttempt(
+                id=attempt_id,
+                task_id=task.id,
+                number=task.attempt_count,
+                worker_id=worker_id,
+                started_at=now,
+                heartbeat_at=now,
+                deadline_at=deadline,
             )
+            session.add(attempt)
+            await session.flush()
+            await record_task(session, task, "claimed", attempt)
             return TaskLease(
                 task.id,
                 attempt_id,
@@ -271,10 +274,11 @@ class TaskQueue:
         require_text(request_id)
         async with self._transaction() as session:
             task, attempt, now = await active_attempt(session, lease)
-            if not task.paid or attempt.request_id is not None:
+            if not task.paid or attempt.request_id is not None or attempt.receipt_ref is not None:
                 raise TaskError("任务未声明付费或已有请求发出记录")
             attempt.request_id = request_id
             attempt.dispatched_at = now
+            await record_task(session, task, "dispatched", attempt)
 
     async def succeed(self, lease: TaskLease, result_ref: str | None = None) -> None:
         """付费任务的结果引用必须能定位已持久化的回执。只有结果与状态同时确认才算成功。"""
@@ -283,11 +287,14 @@ class TaskQueue:
         async with self._transaction() as session:
             task, attempt, now = await active_attempt(session, lease)
             if task.paid:
-                if attempt.request_id is None or result_ref is None:
+                # 复用已核账结果或缓存时没有二次发送，必须交还网关绑定的原回执号。
+                reused = attempt.receipt_ref is not None and attempt.receipt_ref == result_ref
+                if result_ref is None or (attempt.request_id is None and not reused):
                     raise TaskError("付费任务缺少请求标识或结果回执")
                 attempt.receipt_ref = result_ref
             task.result_ref = result_ref
             finish_attempt(task, attempt, now, AttemptStatus.SUCCEEDED)
+            await record_task(session, task, "succeeded", attempt)
 
     def _fail_attempt(
         self,
@@ -321,6 +328,7 @@ class TaskQueue:
         async with self._transaction() as session:
             task, attempt, now = await active_attempt(session, lease)
             self._fail_attempt(task, attempt, now, AttemptStatus.FAILED, retryable=retryable)
+            await record_task(session, task, "failed", attempt)
 
     async def _recover_one(self, session: AsyncSession, cutoff: datetime) -> bool:
         # 每轮领取顺便收回一个过期任务，避免大量历史超时把新任务堵在长事务外。
@@ -342,7 +350,7 @@ class TaskQueue:
             else AttemptStatus.LEASE_EXPIRED
         )
         self._fail_attempt(task, attempt, now, state, retryable=True)
-        await session.flush()
+        await record_task(session, task, state.value, attempt)
         return True
 
     async def recover_expired(self) -> int:
@@ -368,7 +376,9 @@ class TaskQueue:
             if run_id is None:
                 raise TaskError("任务不存在")
             await _lock_active_run(session, run_id)
-            resume_task(await lock_task(session, task_id), utcnow())
+            task = await lock_task(session, task_id)
+            resume_task(task, utcnow())
+            await record_task(session, task, "resumed")
 
     async def abandon(self, task_id: UUID) -> None:
         """确认放弃无法继续的分支，保留失败事实。已发出待核账的请求必须先核账。"""
@@ -379,6 +389,7 @@ class TaskQueue:
             task.status = TaskStatus.FAILED
             task.error_code = "abandoned"
             task.stopped_by_run = False
+            await record_task(session, task, "abandoned")
 
     async def reconcile(
         self,
@@ -406,3 +417,4 @@ class TaskQueue:
             task.result_ref = result_ref
             task.status = TaskStatus.SUCCEEDED if result_ref else TaskStatus.FAILED
             task.error_code = None if result_ref else "reconciled_without_result"
+            await record_task(session, task, "reconciled", attempt)

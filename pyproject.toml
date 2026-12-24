@@ -8,6 +8,7 @@ dependencies = [
     "alembic>=1.14,<2",
     "asyncpg>=0.30,<1",
     "filelock>=3.16,<4",
+    "opentelemetry-sdk>=1.27,<2",
     "pydantic>=2.10,<3",
     "ruamel.yaml>=0.18,<0.20",
     "sqlalchemy[asyncio]>=2.0,<2.1",

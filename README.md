@@ -1,6 +1,6 @@
 # PickPilot
 
-PickPilot 用于对比商品、整理证据并给出购买建议。当前已实现 [M01 工程与配置管理](docs/PickPilot-V1.0-Technical-Architecture.md#m01-工程与配置管理) 和 [M02 数据存储与后台任务](#m02-本机数据库)。商品调研处理器和设置页面在后续模块接入。
+PickPilot 用于对比商品、整理证据并给出购买建议。当前已实现 [M01 工程与配置管理](docs/PickPilot-V1.0-Technical-Architecture.md#m01-工程与配置管理)、[M02 数据存储与后台任务](#m02-本机数据库) 和 [M03 日志、追踪与费用](#m03-日志追踪与费用)。商品调研处理器和设置页面在后续模块接入。
 
 ## 本地运行
 
@@ -91,8 +91,10 @@ uv run --locked pickpilot db check
 
 1. 准备空的 PostgreSQL 实例。在维护库 `postgres` 中由管理员通过 psql 执行一次 [create_pickpilot.sql](scripts/postgres/create_pickpilot.sql)，创建登录角色和应用库。仅此步骤由启动方给 psql 子进程临时传入随机口令 `PICKPILOT_SETUP_PASSWORD`。脚本发现同名库或角色会停止。
 2. 在当前用户的 Windows 通用凭据中保存应用的完整 PostgreSQL 连接串。目标名称与 `credential_refs.database` 一致，口令字段存放连接串，格式为 `postgresql://用户:经URL编码的口令@主机:端口/库名`。管理凭据分开存放，应用只读取自己的凭据。
-3. 使用 `uv run --locked pickpilot db check` 核对目标。首次初始化或有新迁移时用 `uv run --locked pickpilot db upgrade`，Alembic 会按顺序执行尚未应用的迁移，包括 [首版迁移](migrations/versions/0001_m02.py)。不要直接运行迁移文件。降级会删除表和数据，仅在独立临时库中检验。
+3. 使用 `uv run --locked pickpilot db check` 核对目标。首次初始化或有新迁移时用 `uv run --locked pickpilot db upgrade`，Alembic 会按顺序执行尚未应用的迁移，包括 [M02](migrations/versions/0001_m02.py) 和 [M03](migrations/versions/0002_m03.py)。不要直接运行迁移文件。降级会删除表和数据，仅在独立临时库中检验。
 4. `uv run --locked pickpilot db sql` 可以离线预览从空库开始的完整升级 SQL。预览不会连接数据库。在同一库中通过 Alembic 升级后，无需再执行导出的 SQL。
+
+已有 M02 环境可选择 [PostgreSQL 增量 SQL](scripts/postgres/0002_m03.sql) 手动完成 `0001_m02` 到 `0002_m03` 的升级。它与 Alembic 对应步骤二选一。本机已通过 Alembic 完成升级。
 
 ### 从一次任务读懂 M02
 
@@ -121,9 +123,29 @@ async def example():
 ```
 
 - [事务](src/pickpilot/core/database/transaction.py) 把选购、调研版本和任务一起提交。任何一步失败都会回滚。耗时查询在事务提交后交给 [Worker](src/pickpilot/core/tasks/worker.py)。`run_once()` 最多领取一项已注册类型的任务，结果按任务编号查询。
-- [队列](src/pickpilot/core/tasks/queue.py) 按任务依赖、优先级和并发限制分配租约。付费处理器应在发送前调用 `await ctx.mark_dispatched(request_id)`。如果已发送但结果不明，任务进入待核账，核对供应商回执后调用 `reconcile()`。普通请求也只有显式声明可安全重试时才自动重试。
+- [队列](src/pickpilot/core/tasks/queue.py) 按任务依赖、优先级和并发限制分配租约。使用 M03 网关时传入 `lease=ctx.lease`，网关会自动登记发送。自行管理发送的底层处理器才需要先调用 `await ctx.mark_dispatched(request_id)`。如果已发送但结果不明，任务进入待核账，核对供应商回执后调用 `reconcile()`。普通请求也只有显式声明可安全重试时才自动重试。
 - [缓存](src/pickpilot/core/cache/service.py) 按选购、授权范围和查询内容复用结果，报价有单独的有效期。[文件存储](src/pickpilot/core/storage/service.py) 在授权过期后拒绝读取。业务层负责核验授权并分配授权标识，撤回授权时调用 `files.revoke()`。一个数据库使用一个专用媒体目录。
 - 常驻处理任务时调用 `await services.run_worker(worker_id, handlers, stop)`，`stop` 是 `asyncio.Event`。启动时和每隔 `storage.cleanup_interval_seconds` 秒检查过期文件与缓存。退出期间暂停物理清理，重启后补扫。单次执行 `run_once()` 和命令行检查都不会启动常驻进程。
+
+## M03 日志、追踪与费用
+
+用 `run_id` 查看同一轮调研。比如 Worker 查价超时，可以从任务的失败事件找到尝试编号，再核对工具调用、回执和费用。可在 DBeaver 的 `research_runs` 表查看已有的调研编号和选购编号。早于 M03 的历史调研没有当时的事件明细。
+
+| 用途 | 命令，尖括号内替换为实际 UUID |
+| --- | --- |
+| 查看时间线 | `uv run pickpilot trace show <run_id>` |
+| 反查一条证据关联的调用 | `uv run pickpilot trace show <run_id> --evidence <evidence_id>` |
+| 查看估算、实付和待核账 | `uv run pickpilot trace costs <run_id>` |
+| 导出单轮档案 | `uv run pickpilot trace export <run_id>` |
+| 导出整次选购及版本索引 | `uv run pickpilot trace export-case <case_id>` |
+| 开启本轮模型正文诊断 | `uv run pickpilot trace diagnostics <run_id> --scope model --authorize` |
+| 收回诊断权限 | `uv run pickpilot trace diagnostics <run_id> --scope off` |
+
+- [运行日志](src/pickpilot/core/observability/runtime.py) 默认写入 `.pickpilot/logs`。日志故障时先缓冲，达到上限后丢弃最旧的记录。可查 `services.log.degraded` 和 `services.log.dropped`。
+- [调研档案](src/pickpilot/core/observability/archive.py) 从本机 PostgreSQL 读取。[事件](src/pickpilot/core/observability/events.py) 按轮排序，跟随任务的业务事务提交。导出到 `.pickpilot/exports`，包括报告、事件、按调用整理的交互、证据、脱敏配置和清单。回看不触发真实请求。
+- 正文采集默认关闭。要采集后续消息，需在 `config/config.yaml` 中设置 `logging.diagnostic_body_scope` 为 `model`、`tool` 或 `both`，让运行服务加载该配置，再按调研授权。适配器还要逐次确认来源允许保存。撤权会清除该轮数据库正文和含本轮的受管导出包，另存的副本需自行管理。常驻 Worker 定期清理过期档案。
+- [网关](src/pickpilot/core/observability/gateway.py) 接收实际发送函数。[账本](src/pickpilot/core/observability/ledger.py) 要求明确授权。收费还要核对币种、价目版本、单次和整轮预算，当前预算未填，不能发起收费请求。同一逻辑请求复用 `request_id`。处理器向队列返回 `str(outcome.receipt_id)`。付费调用中断时先核实供应商回执，再用 `ledger.confirm()` 补账并用 `tasks.reconcile()` 结束对应尝试。
+- [完整离线示例](tests/unit/test_observability.py) 用虚构的模型和查价工具，演示 Worker 执行、查证据、费用去重与撤权。真实模型和商品平台由后续模块接入。
 
 ## 离线开发检查
 
@@ -138,4 +160,4 @@ uv run --locked mypy src
 
 M02 离线用例在临时 SQLite 库中验证事务、版本、队列、缓存和文件权限。默认 `pytest` 只运行 `tests/unit`。
 
-[PostgreSQL 联调](tests/integration/test_postgres.py) 需要单独授权和本机管理员凭据别名。显式运行 `uv run --locked pytest tests/integration -q -s --pg-admin-ref 'PickPilot/PostgreSQL/127.0.0.1:5432/postgres'` 会在本机实例创建随机命名的临时库，以普通应用角色验证迁移、并发领取、失败回滚、连接池重建和待核账恢复，最后只删除本次创建的临时库。
+[PostgreSQL 联调](tests/integration/test_postgres.py) 需要单独授权和本机管理员凭据别名。显式运行 `uv run --locked pytest tests/integration -q -s --pg-admin-ref 'PickPilot/PostgreSQL/127.0.0.1:5432/postgres'` 会在本机实例创建随机命名的临时库，以普通应用角色验证迁移、并发领取、失败回滚、连接池重建、待核账恢复、事件并发排序、费用去重及诊断脱敏，最后只删除本次创建的临时库。

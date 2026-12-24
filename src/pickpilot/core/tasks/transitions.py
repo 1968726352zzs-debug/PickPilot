@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from pickpilot.core.database.base import utcnow
 from pickpilot.core.exceptions import TaskError
+from pickpilot.core.observability.events import append_event
 
 from .contracts import LeaseLost, TaskLease
 from .models import AttemptStatus, ResearchTask, TaskAttempt, TaskStatus
@@ -78,15 +79,52 @@ def finish_attempt(
         task.status = TaskStatus.FAILED
 
 
+async def record_task(
+    session: AsyncSession,
+    task: ResearchTask,
+    action: str,
+    attempt: TaskAttempt | None = None,
+    *,
+    dependencies: tuple[UUID, ...] = (),
+) -> None:
+    """只记录状态变化，不按心跳频率写流水。事件与任务同事务，业务回滚时一起撤销。"""
+    elapsed = None
+    if attempt and attempt.finished_at:
+        elapsed = int((attempt.finished_at - attempt.started_at).total_seconds() * 1000)
+    await append_event(
+        session,
+        task.run_id,
+        "task." + action,
+        task.status.value,
+        task_id=task.id,
+        attempt_id=attempt.id if attempt else None,
+        details={
+            "task_kind": task.kind,
+            "parent_task_id": task.parent_task_id,
+            "media": task.media,
+            "paid": task.paid,
+            "retry_count": task.retry_count,
+            "dependencies": dependencies,
+            "error_code": task.error_code,
+            "attempt_number": attempt.number if attempt else None,
+            "attempt_status": attempt.status.value if attempt else None,
+            "worker_id": attempt.worker_id if attempt else None,
+            "elapsed_ms": elapsed,
+        },
+    )
+
+
 async def stop_task_in(session: AsyncSession, task: ResearchTask, *, by_run: bool) -> None:
     if task.status not in STOPPABLE:
         raise TaskError("当前任务状态不允许停止")
+    attempt = None
     if task.status == TaskStatus.RUNNING:
         attempt = await latest_attempt(session, task)
         finish_attempt(task, attempt, utcnow(), AttemptStatus.STOPPED, "stopped")
     else:
         task.status = TaskStatus.STOPPED
     task.stopped_by_run = by_run and task.status == TaskStatus.STOPPED
+    await record_task(session, task, "stopped", attempt)
 
 
 def resume_task(task: ResearchTask, now: datetime) -> None:
@@ -133,6 +171,7 @@ async def resume_run_in(session: AsyncSession, run_id: UUID) -> None:
     for task in tasks:
         if task.retry_safe or task.attempt_count == 0:
             resume_task(task, now)
+            await record_task(session, task, "resumed")
 
 
 async def assert_run_done_in(session: AsyncSession, run_id: UUID) -> None:

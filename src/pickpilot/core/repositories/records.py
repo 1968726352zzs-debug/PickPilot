@@ -9,6 +9,7 @@ from sqlalchemy import select
 
 from pickpilot.core.exceptions import RepositoryError
 from pickpilot.core.models import EvidenceRecord, PriceSnapshot, Product, ResearchRun
+from pickpilot.core.observability.events import append_event
 from pickpilot.core.repositories._shared import Repository, document, require_ids, text, timestamp
 
 
@@ -49,7 +50,7 @@ class ProductRepository(_ResearchRecords):
         self, case_id: UUID, run_id: UUID, *, name: str, details: dict[str, Any] | None = None
     ) -> Product:
         await self._writable_run(case_id, run_id)
-        return await self._save(
+        row = await self._save(
             Product(
                 case_id=case_id,
                 run_id=run_id,
@@ -57,12 +58,16 @@ class ProductRepository(_ResearchRecords):
                 details=document(details) if details is not None else {},
             )
         )
+        await append_event(
+            self.session, run_id, "product.added", "saved", details={"product_id": row.id}
+        )
+        return row
 
     async def reuse(self, case_id: UUID, run_id: UUID, *, source_product_id: UUID) -> Product:
         """复用完全相同的规格和店铺。用户改了套餐时改用 add，避免沿用旧证据。"""
         run = await self._writable_run(case_id, run_id)
         source = await self._previous(Product, run, source_product_id)
-        return await self._save(
+        row = await self._save(
             Product(
                 case_id=case_id,
                 run_id=run_id,
@@ -71,6 +76,10 @@ class ProductRepository(_ResearchRecords):
                 source_product_id=source.id,
             )
         )
+        await append_event(
+            self.session, run_id, "product.reused", "saved", details={"product_id": row.id}
+        )
+        return row
 
     async def list(self, case_id: UUID, run_id: UUID) -> list[Product]:
         require_ids(case_id, run_id)
@@ -101,7 +110,7 @@ class PriceRepository(_ResearchRecords):
             raise RepositoryError("金额必须为非负、有限的 Decimal")
         await self._writable_run(case_id, run_id)
         await self._product(case_id, run_id, product_id)
-        return await self._save(
+        row = await self._save(
             PriceSnapshot(
                 case_id=case_id,
                 run_id=run_id,
@@ -114,6 +123,14 @@ class PriceRepository(_ResearchRecords):
                 conditions=document(conditions) if conditions is not None else {},
             )
         )
+        await append_event(
+            self.session,
+            run_id,
+            "price.added",
+            "saved",
+            details={"price_id": row.id, "product_id": row.product_id},
+        )
+        return row
 
     async def list(self, case_id: UUID, run_id: UUID) -> list[PriceSnapshot]:
         require_ids(case_id, run_id)
@@ -172,7 +189,7 @@ class EvidenceRepository(_ResearchRecords):
                 raise RepositoryError("请关联本轮该候选的报价")
         if file_id is not None:
             await self._check_file(case_id, file_id, scope, run_id=run_id)
-        return await self._save(
+        row = await self._save(
             EvidenceRecord(
                 case_id=case_id,
                 run_id=run_id,
@@ -184,6 +201,20 @@ class EvidenceRepository(_ResearchRecords):
                 details=document(details) if details is not None else {},
             )
         )
+        await append_event(
+            self.session,
+            run_id,
+            "evidence.added",
+            "saved",
+            details={
+                "evidence_id": row.id,
+                "product_id": row.product_id,
+                "evidence_ids": [row.id],
+                "price_id": row.price_id,
+                "file_id": row.file_id,
+            },
+        )
+        return row
 
     async def reuse(
         self,
@@ -210,7 +241,7 @@ class EvidenceRepository(_ResearchRecords):
         if source.file_id is not None:
             # 原附件可以来自更早的一轮。上面已核对来源关系，这里再检查当前访问许可。
             await self._check_file(case_id, source.file_id, scope, run_id=None)
-        return await self._save(
+        row = await self._save(
             EvidenceRecord(
                 case_id=case_id,
                 run_id=run_id,
@@ -222,6 +253,20 @@ class EvidenceRepository(_ResearchRecords):
                 details=document(source.details),
             )
         )
+        await append_event(
+            self.session,
+            run_id,
+            "evidence.reused",
+            "saved",
+            details={
+                "evidence_id": row.id,
+                "product_id": row.product_id,
+                "evidence_ids": [row.id],
+                "price_id": row.price_id,
+                "file_id": row.file_id,
+            },
+        )
+        return row
 
     async def list(self, case_id: UUID, run_id: UUID) -> list[EvidenceRecord]:
         require_ids(case_id, run_id)

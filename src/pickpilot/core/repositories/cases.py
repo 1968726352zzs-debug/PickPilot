@@ -16,6 +16,8 @@ from pickpilot.core.models import (
     RunStatus,
     ShoppingCase,
 )
+from pickpilot.core.observability.events import append_event
+from pickpilot.core.observability.privacy import redact
 from pickpilot.core.repositories._shared import WRITABLE, Repository, document, require_ids, text
 from pickpilot.core.repositories.records import (
     EvidenceRepository,
@@ -73,7 +75,7 @@ class RunRepository(Repository):
         last = await self.session.scalar(
             select(func.max(ResearchRun.revision)).where(ResearchRun.case_id == case_id)
         )
-        return await self._save(
+        run = await self._save(
             ResearchRun(
                 case_id=case_id,
                 revision=(last or 0) + 1,
@@ -84,6 +86,18 @@ class RunRepository(Repository):
                 config_snapshot=config.redacted(),
             )
         )
+        await append_event(
+            self.session,
+            run.id,
+            "run.started",
+            run.status.value,
+            details={
+                "config_version": run.config_version,
+                "revision": run.revision,
+                "parent_run_id": parent_run_id,
+            },
+        )
+        return run
 
     async def get(self, case_id: UUID, run_id: UUID, *, for_update: bool = False) -> ResearchRun:
         return await self._run(case_id, run_id, for_update=for_update)
@@ -132,7 +146,7 @@ class RunRepository(Repository):
             raise RepositoryError("仅在产生部分结果或完成调研时保存结论")
 
         # 先验证参数，再改变队列。省略检查点表示沿用，传入空对象才是主动清空。
-        next_checkpoint = document(checkpoint) if checkpoint is not None else run.checkpoint
+        next_checkpoint = redact(document(checkpoint)) if checkpoint is not None else run.checkpoint
         next_result = document(result) if result is not None else run.result
         next_reason = text(reason) if reason is not None else None
         if status == RunStatus.COMPLETED:
@@ -146,4 +160,15 @@ class RunRepository(Repository):
         run.reason = next_reason
         run.result = next_result
         await self.session.flush()
+        # 用户原话和调研结果由业务表保管，时间线只引用关键状态和证据编号。
+        await append_event(
+            self.session,
+            run.id,
+            "run.transition",
+            status.value,
+            details={
+                "checkpoint_present": bool(next_checkpoint),
+                "config_version": run.config_version,
+            },
+        )
         return run

@@ -6,6 +6,8 @@ from dataclasses import dataclass
 
 from pickpilot.core.database.base import utcnow
 from pickpilot.core.exceptions import TaskError
+from pickpilot.core.observability.runtime import RuntimeLog
+from pickpilot.core.observability.tracing import current, span
 
 from .contracts import LeaseLost, RetryableError, TaskLease, require_text
 from .queue import TaskQueue
@@ -26,7 +28,15 @@ type Handler = Callable[[TaskContext], Awaitable[str | None]]
 
 
 class Worker:
-    def __init__(self, queue: TaskQueue, worker_id: str, handlers: Mapping[str, Handler]) -> None:
+    def __init__(
+        self,
+        queue: TaskQueue,
+        worker_id: str,
+        handlers: Mapping[str, Handler],
+        *,
+        runtime: RuntimeLog | None = None,
+    ) -> None:
+        self.runtime = runtime
         require_text(worker_id)
         if not handlers:
             raise TaskError("后台进程尚未注册任务处理器")
@@ -41,7 +51,30 @@ class Worker:
     async def _invoke(self, lease: TaskLease) -> str | None:
         return await self.handlers[lease.kind](TaskContext(lease, self.queue))
 
+    async def _report(self, lease: TaskLease, status: str, error: Exception | None = None) -> None:
+        # 同一个执行尝试在运行日志和调研档案中使用一致的编号，异常正文由日志组件隔离。
+        ctx = current(lease.run_id)
+        if self.runtime and ctx:
+            await asyncio.to_thread(
+                self.runtime.emit,
+                "ERROR" if error else "INFO",
+                "task.execute",
+                module="worker",
+                status=status,
+                error=error,
+                worker_id=self.worker_id,
+                run_id=lease.run_id,
+                task_id=lease.task_id,
+                attempt_id=lease.attempt_id,
+                trace_id=ctx.trace_id,
+                span_id=ctx.span_id,
+            )
+
     async def _execute(self, lease: TaskLease) -> None:
+        with span(lease.run_id, "task.execute", task_id=lease.task_id, attempt_id=lease.attempt_id):
+            await self._execute_traced(lease)
+
+    async def _execute_traced(self, lease: TaskLease) -> None:
         """后台等待时定期续租，停止或失租后取消本地工作，不再尝试提交旧结果。"""
         try:
             await self._execute_current(lease)
@@ -75,19 +108,24 @@ class Worker:
                 return
             try:
                 result = operation.result()
-            except RetryableError:
+            except RetryableError as exc:
                 await self.queue.fail(lease, retryable=True)
-            except Exception:
+                await self._report(lease, "retryable_error", exc)
+            except Exception as exc:
                 # 处理器异常只影响当前分支。避免把带签名链接、请求正文等原始错误写入数据库。
                 await self.queue.fail(lease)
+                await self._report(lease, "failed", exc)
             else:
                 # 付费回执缺失或引用无效同样属于当前任务失败，已有发送记录时自动转待核账。
                 try:
                     await self.queue.succeed(lease, result)
                 except LeaseLost:
                     raise
-                except TaskError:
+                except TaskError as exc:
                     await self.queue.fail(lease)
+                    await self._report(lease, "invalid_result", exc)
+                else:
+                    await self._report(lease, "succeeded")
         finally:
             # 外层被强制取消时，租约交给队列过期回收。处理器必须配合取消，禁止私自派生付费工作。
             if not operation.done():

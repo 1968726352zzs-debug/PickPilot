@@ -1,4 +1,4 @@
-"""M02 的统一装配入口。后续 Agent 只需提供已确认的调研输入和任务处理器。"""
+"""调研服务统一装配入口。后续 Agent 只需提供已确认的调研输入和任务处理器。"""
 
 import asyncio
 import logging
@@ -7,14 +7,20 @@ from contextlib import asynccontextmanager
 from dataclasses import fields
 from pathlib import Path
 
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from pickpilot.core.cache import PersistentCache
-from pickpilot.core.config import ConfigSnapshot
+from pickpilot.core.config import ConfigManager, ConfigSnapshot, ProjectConfig
 from pickpilot.core.config.loader import PROJECT_ROOT
 from pickpilot.core.database.engine import open_database
 from pickpilot.core.database.transaction import UnitOfWork, transaction
-from pickpilot.core.exceptions import CacheError, ConfigError, StorageError
+from pickpilot.core.exceptions import CacheError, ConfigError, StorageError, TraceError
+from pickpilot.core.observability.archive import Archive
+from pickpilot.core.observability.events import cleanup_events
+from pickpilot.core.observability.gateway import CallGateway
+from pickpilot.core.observability.ledger import CostLedger
+from pickpilot.core.observability.runtime import RuntimeLog
 from pickpilot.core.storage import FileStore
 from pickpilot.core.tasks import Handler, TaskQueue, TaskSettings, Worker
 
@@ -28,6 +34,7 @@ class ResearchServices:
         snapshot: ConfigSnapshot,
         *,
         project_root: Path = PROJECT_ROOT,
+        manager: ConfigManager | None = None,
     ) -> None:
         self.sessions = sessions
         self.snapshot = snapshot
@@ -41,6 +48,9 @@ class ResearchServices:
             "storage.media_dir",
             "storage.media_retention_days",
             "storage.cleanup_interval_seconds",
+            "logging.trace_retention_days",
+            "logging.export_retention_days",
+            "storage.export_dir",
         )
         settings = TaskSettings(**config.runtime.model_dump(include=keys))
         self.tasks = TaskQueue(sessions, settings)
@@ -67,6 +77,21 @@ class ResearchServices:
         if media == root or media.resolve() != media or not media.is_relative_to(root):
             raise ConfigError("storage.media_dir 需使用项目内独立的媒体目录")
         self.files = FileStore(sessions, root=media, retention_days=days)
+        # 同一轮保留启动配置用于复盘。若应用持有 M01 管理器，后续付费请求还要遵守最新预算。
+        self.log = RuntimeLog(config, project_root=root, service="research")
+        self._manager = manager
+        self.archive = Archive(sessions, self._policy, project_root=root)
+        self.ledger = CostLedger(sessions, lambda: self._policy().budget)
+        self.calls = CallGateway(sessions, self._policy, self.ledger, self.log)
+
+    def _policy(self) -> ProjectConfig:
+        """运行沿用启动时的目录，权限、预算和保留限制每次从已生效配置读取。"""
+        config = self.snapshot.config
+        if self._manager:
+            latest = self._manager.current.config
+            config.logging = latest.logging
+            config.budget = latest.budget
+        return config
 
     @asynccontextmanager
     async def transaction(self) -> AsyncIterator[UnitOfWork]:
@@ -76,7 +101,7 @@ class ResearchServices:
 
     def worker(self, worker_id: str, handlers: Mapping[str, Handler]) -> Worker:
         """只领取本执行器已注册处理器的任务，防止媒体任务被普通执行器误领。"""
-        return Worker(self.tasks, worker_id, handlers)
+        return Worker(self.tasks, worker_id, handlers, runtime=self.log)
 
     async def run_worker(
         self, worker_id: str, handlers: Mapping[str, Handler], stop: asyncio.Event
@@ -99,6 +124,18 @@ class ResearchServices:
                 await self.cache.cleanup_expired()
             except CacheError:
                 logger.warning("过期缓存清理失败，下一轮将重试，请检查数据库")
+            try:
+                await cleanup_events(self.sessions, self._policy())
+                await self.archive.cleanup_expired()
+            except (TraceError, ConfigError, SQLAlchemyError, OSError) as exc:
+                await asyncio.to_thread(
+                    self.log.emit,
+                    "WARNING",
+                    "archive.cleanup",
+                    error=exc,
+                    next_action="retry",
+                    config_version=self.snapshot.version,
+                )
             # 与固定 sleep 不同，退出信号能立即唤醒后台清理，不必等满整个间隔。
             try:
                 await asyncio.wait_for(stop.wait(), timeout=self._cleanup_interval)
@@ -107,7 +144,13 @@ class ResearchServices:
 
 
 @asynccontextmanager
-async def open_services(snapshot: ConfigSnapshot) -> AsyncIterator[ResearchServices]:
+async def open_services(
+    snapshot: ConfigSnapshot, *, manager: ConfigManager | None = None
+) -> AsyncIterator[ResearchServices]:
     """在应用启动时装配一次。只读配置、导出 SQL 等操作无需创建这些服务。"""
     async with open_database(snapshot.config) as db:
-        yield ResearchServices(db.sessions, snapshot)
+        services = ResearchServices(db.sessions, snapshot, manager=manager)
+        try:
+            yield services
+        finally:
+            await asyncio.to_thread(services.log.close)

@@ -6,7 +6,7 @@ from contextlib import asynccontextmanager
 from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from alembic import command
@@ -30,6 +30,9 @@ from pickpilot.core.database.migrations import (
 from pickpilot.core.database.registry import metadata
 from pickpilot.core.exceptions import StorageError
 from pickpilot.core.models import ShoppingCase
+from pickpilot.core.observability.events import append_event, timeline
+from pickpilot.core.observability.ledger import CostLedger
+from pickpilot.core.observability.models import RunEvent
 from pickpilot.core.services import ResearchServices
 from pickpilot.core.tasks import TaskSpec, TaskStatus
 
@@ -59,7 +62,7 @@ async def temporary_database(snapshot: ConfigSnapshot, admin_ref: str) -> AsyncI
         ):
             raise RuntimeError("不是预期的本机 PostgreSQL 实例")
     admin = create_async_engine(admin_url, isolation_level="AUTOCOMMIT", hide_parameters=True)
-    name = "pickpilot_m02_" + uuid4().hex
+    name = "pickpilot_m03_" + uuid4().hex
     # 名称只来自常量和 UUID。必须确认建库成功后才允许进入清理流程。
     try:
         async with admin.connect() as conn:
@@ -97,8 +100,20 @@ def downgrade_all(conn: Connection) -> None:
     command.downgrade(config, "base")
 
 
+def migrate_previous(conn: Connection) -> None:
+    config = migration_config()
+    config.attributes["connection"] = conn
+    command.upgrade(config, "0001_m02")
+
+
 async def exercise_migration(engine: AsyncEngine) -> None:
+    # 先建一条仅依赖 M02 的虚构记录，验证已有数据库升级至 M03 后的可读性。
+    async with engine.begin() as conn:
+        await conn.run_sync(migrate_previous)
+        await conn.execute(ShoppingCase.__table__.insert().values(title="旧版本样本"))
     await upgrade(engine)
+    async with engine.connect() as conn:
+        assert await conn.scalar(select(ShoppingCase.title)) == "旧版本样本"
     async with engine.begin() as conn:
         await conn.run_sync(check_structure)
         await conn.run_sync(downgrade_all)
@@ -110,6 +125,80 @@ async def exercise_migration(engine: AsyncEngine) -> None:
         await conn.run_sync(check_structure)
 
 
+async def exercise_traces(db: Database, services: ResearchServices, run_id: UUID) -> None:
+    """并发请求独立提交，模拟多进程写入同一轮。不联系任何真实供应商。"""
+    config = services.snapshot.config
+    await services.archive.diagnostics(run_id, scope="both", authorized=True)
+
+    async def write(identifier: UUID) -> int:
+        async with db.sessions.begin() as session:
+            row = await append_event(
+                session,
+                run_id,
+                "model.request",
+                "sent",
+                event_id=identifier,
+                details={"summary": "虚构商品"},
+                body={"messages": [{"content": "模拟查价", "api_key": "FAKE_PRIVATE_M03"}]},
+                body_allowed=True,
+                config=config,
+            )
+            return row.seq
+
+    identifiers = [uuid4() for _ in range(8)]
+    seq = await asyncio.gather(*(write(i) for i in identifiers))
+    assert len(set(seq)) == 8 and max(seq) - min(seq) == 7
+    assert await write(identifiers[0]) == seq[0]
+    async with db.sessions() as session:
+        events = await timeline(session, run_id, config)
+        assert [e["seq"] for e in events] == list(range(1, len(events) + 1))
+        assert all(e["body_state"] == "captured" for e in events[-8:])
+        assert "FAKE_PRIVATE_M03" not in str(list(await session.scalars(select(RunEvent.body))))
+
+    # 同一逻辑请求并发到达时只能派发一次。同一供应商回执即使关联两个请求也只计费一次。
+    policy = config.budget
+    policy.currency = "CNY"
+    policy.max_cost_per_run = 1
+    policy.max_cost_per_call = 0.5
+    policy.pricing_version = "fixture"
+    ledger = CostLedger(db.sessions, policy)
+
+    async def reserve(key: str):
+        return await ledger.reserve(
+            run_id,
+            request_id=key,
+            provider="fixture",
+            authorized=True,
+            currency="CNY",
+            estimate=Decimal("0.3"),
+            pricing_version="fixture",
+        )
+
+    receipts = await asyncio.gather(*(reserve("video") for _ in range(6)))
+    assert sum(r.dispatch for r in receipts) == 1 and len({r.receipt_id for r in receipts}) == 1
+    second = await reserve("other")
+    await asyncio.gather(
+        *(
+            ledger.confirm(
+                run_id, r.receipt_id, amount=Decimal("0.21"), provider_request_id="single-charge"
+            )
+            for r in (receipts[0], second)
+        )
+    )
+    costs = await ledger.summary(run_id)
+    assert Decimal(costs["actual"]) == Decimal("0.21") and costs["duplicates"] == 1
+    assert costs["pending"] == 0 and costs["charged_calls"] == 1
+    exported = await services.archive.export(run_id)
+    assert "FAKE_PRIVATE_M03" not in "".join(
+        p.read_text(encoding="utf-8") for p in exported.iterdir()
+    )
+    await services.archive.diagnostics(run_id, scope="off")
+    assert not exported.exists()
+    async with db.sessions() as session:
+        assert not any(await session.scalars(select(RunEvent.body)))
+    print("M03 迁移与回滚、8 路并发排序、请求和回执去重、诊断脱敏及撤权通过")
+
+
 @pytest.mark.asyncio
 async def test_postgres_lifecycle(pytestconfig: pytest.Config, tmp_path: Path) -> None:
     admin_ref = pytestconfig.getoption("--pg-admin-ref")
@@ -119,6 +208,7 @@ async def test_postgres_lifecycle(pytestconfig: pytest.Config, tmp_path: Path) -
     # 测试媒体只能落入 pytest 分配的临时目录，不复用真实业务目录。
     config.storage.media_dir = "test-media"
     config.runtime.poll_seconds = 0.05
+    config.logging.diagnostic_body_scope = "both"
     snapshot = ConfigSnapshot(1, config)
     async with temporary_database(snapshot, admin_ref) as db:
         await exercise_migration(db.engine)
@@ -156,6 +246,8 @@ async def test_postgres_lifecycle(pytestconfig: pytest.Config, tmp_path: Path) -
             )
             spec = TaskSpec(run.id, "price", "test-price", retry_safe=True)
             job_id = await services.tasks.enqueue_in(work.session, spec)
+
+        await exercise_traces(db, services, run.id)
 
         # 多个连接竞争同一条 PostgreSQL 行，只能发出一份租约。
         queue = services.tasks

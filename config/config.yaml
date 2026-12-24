@@ -114,23 +114,30 @@ budget:  # 调研成本控制，填写上限不代表获得付费授权。
   exchange_rate_source: null  # 跨币种估算使用的汇率来源标识，账本另记实际时间和汇率。
 
 logging:  # 运行日志、调研档案与性能跟踪
-  level: null  # 普通日志的最低记录级别，例如 INFO 或 DEBUG。
+  level: INFO  # 普通日志的最低记录级别，例如 INFO 或 DEBUG。
   module_levels: {}  # 按模块指定不同日志级别，空映射表示统一使用普通日志级别。
-  retention_days: null  # 普通运行日志的保留天数。
-  rotation_mb: null  # 单个日志文件触发轮转的大小，单位为 MB。
-  max_total_mb: null  # 本地运行日志的容量上限，单位为 MB。
-  trace_retention_days: null  # 脱敏调研交互档案的保留天数。
-  diagnostic_body_scope: null  # 单次深度诊断允许记录的脱敏正文范围，必须限定在该次授权内。
-  diagnostic_retention_days: null  # 单次深度诊断正文的保留天数，启用诊断仍需单次授权。
-  export_retention_days: null  # 本机导出档案的保留天数。
-  external_tracing: null  # 是否允许外部追踪，须在用户另行授权和完成脱敏后才能发送。
+  console: false  # 是否同时在控制台显示运行日志，关闭不影响错误提示和数据库档案。
+  buffer_size: 100  # 写入日志失败时，当前服务最多在内存中保留的脱敏记录数。
+  lock_timeout_seconds: 0.1  # 多个进程轮转同一日志时，获取文件锁的最长等待秒数。
+  retention_days: 14  # 普通运行日志的保留天数。
+  rotation_mb: 5  # 单个日志文件触发轮转的大小，单位为 MB。
+  max_total_mb: 50  # 本地运行日志的容量上限，单位为 MB。
+  trace_retention_days: 90  # 脱敏调研交互档案的保留天数。
+  trace_max_mb: 256  # 数据库事件摘要的总容量上限，单位 MB，清理时优先移除最早的记录。
+  diagnostic_body_scope: "off"  # 单轮允许采集的最大范围，off 关闭、model 模型、tool 工具、both 两者。仍需逐轮开启并确认来源许可。
+  diagnostic_max_mb: 32  # 诊断正文总容量上限，单位 MB，超限优先清理最早的正文。
+  diagnostic_body_bytes: 16384  # 单次事件允许保存的脱敏正文最大字节数，超出时记录截断状态。
+  diagnostic_retention_days: 1  # 单次深度诊断正文的保留天数，启用诊断仍需单次授权。
+  export_max_mb: 128  # 本地导出包的总容量上限，单位 MB。
+  export_retention_days: 7  # 本机导出档案的保留天数。
+  external_tracing: false  # 是否允许外部追踪，须在用户另行授权和完成脱敏后才能发送。
 
 storage:  # 文件和数据库访问设置
   media_dir: .pickpilot/media  # 已获许可的媒体文件存放目录。
   media_retention_days: 7  # 已获许可的媒体资料最长保留天数，不能超过许可期限。
   cleanup_interval_seconds: 3600  # 常驻任务检查过期媒体与缓存的间隔，单位秒，填正整数。过期后立即禁止访问。
-  log_dir: null  # 本地运行日志目录。
-  export_dir: null  # 调研档案导出目录。
+  log_dir: .pickpilot/logs  # 本地运行日志目录。
+  export_dir: .pickpilot/exports  # 调研档案导出目录。
   history_dir: .pickpilot/history  # 配置快照目录，使用项目内相对路径。历史只保存凭据别名，修改目录后旧版本仍从原位置回滚。
   db_pool_size: 5  # 每个进程的数据库连接池容量，填正整数。
   db_timeout_seconds: 10  # 连接数据库或从连接池取连接的等待上限，单位秒，须大于 0。

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -88,6 +89,19 @@ class ConfigManager:
             raise ConfigError("尚无有效配置，请先调用 reload() 加载项目配置")
         return self._active
 
+    def _record_change(self, action: str) -> None:
+        """版本记录是配置的事实来源。额外的排障日志只写操作和版本，失败不能让已提交的变更看似失败。"""
+        from pickpilot.core.observability.runtime import RuntimeLog
+
+        try:
+            log = RuntimeLog(self.current.config, project_root=self._root, service="config")
+            try:
+                log.emit("INFO", "config." + action, config_version=self.current.version)
+            finally:
+                log.close()
+        except (OSError, ConfigError):
+            logging.getLogger(__name__).warning("配置已生效，无法写运行日志，请检查日志目录及设置")
+
     def reload(self) -> ConfigSnapshot:
         """手动编辑后显式生效。同一文件重读或重启时沿用已有版本。"""
         with self._transaction():
@@ -99,6 +113,7 @@ class ConfigManager:
                 )
             # 直到解析、校验、版本记录全部成功，才发布新对象。任一步出错都保留旧快照。
             self._active = ConfigSnapshot(last.version, document.config)
+            self._record_change("load")
             return self._active
 
     def history(self) -> list[HistoryEntry]:
@@ -164,4 +179,6 @@ class ConfigManager:
             )
             version = entry.version
         self._active = ConfigSnapshot(version, candidate.config)
+        if version != expected_version:
+            self._record_change("rollback" if restored_from is not None else "save")
         return self._active

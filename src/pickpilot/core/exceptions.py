@@ -35,3 +35,11 @@ class CacheError(PickPilotError):
 
 class StorageError(PickPilotError):
     """文件不在授权范围内、已经过期或无法安全存取。"""
+
+
+class TraceError(PickPilotError):
+    """追踪上下文缺失、交互事件不合法或档案不可用。禁止暴露原始内容。"""
+
+
+class BillingError(PickPilotError):
+    """调用预算或回执存在问题，必须在继续付费前核对账本。"""

@@ -282,12 +282,19 @@ LogLevel = Annotated[Text, AfterValidator(_check_log_level)]
 
 class LoggingConfig(_ConfigSection):
     level: LogLevel | None
+    console: Flag
+    buffer_size: Count
+    lock_timeout_seconds: PositiveNumber
     module_levels: dict[Text, LogLevel]
     retention_days: Count | None
     rotation_mb: PositiveNumber | None
     max_total_mb: PositiveNumber | None
     trace_retention_days: Count | None
-    diagnostic_body_scope: Text | None
+    trace_max_mb: PositiveNumber
+    diagnostic_body_scope: Literal["off", "model", "tool", "both"] | None
+    diagnostic_max_mb: PositiveNumber
+    diagnostic_body_bytes: Count
+    export_max_mb: PositiveNumber
     diagnostic_retention_days: Count | None
     export_retention_days: Count | None
     external_tracing: Flag | None
