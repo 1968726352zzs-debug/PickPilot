@@ -1,6 +1,6 @@
 # PickPilot
 
-PickPilot 用于对比商品、整理证据并给出购买建议。当前已实现 [M01 工程与配置管理](docs/PickPilot-V1.0-Technical-Architecture.md#m01-工程与配置管理)。这一阶段可以在本地检查、加载、保存和回滚配置。商品调研和设置页面按后续模块开发。
+PickPilot 用于对比商品、整理证据并给出购买建议。当前已实现 [M01 工程与配置管理](docs/PickPilot-V1.0-Technical-Architecture.md#m01-工程与配置管理) 和 [M02 数据存储与后台任务](#m02-本机数据库)。商品调研处理器和设置页面在后续模块接入。
 
 ## 本地运行
 
@@ -65,13 +65,77 @@ print(snapshot.version, config.sources.primary.provider)
 
 后续调研档案调用 `snapshot.redacted()` 获取隐藏了凭据别名、监听地址和本地目录的内容。实际付费动作还需在执行时检查最新限额和用户授权，历史配置版本本身不授予任何权限。
 
+## M02 本机数据库
+
+本机使用 PostgreSQL 18.7，数据在 `D:\PostgreSQL\18\data`，仅监听 `127.0.0.1:5432`。应用以普通角色 `pickpilot` 连接 `PickPilot`，库名保留大小写。当前 Windows 用户的凭据管理器保存连接串，[配置文件](config/config.yaml) 中的 `credential_refs.database` 只保存别名。
+
+**日常检查**　在项目根目录执行 `uv run --locked pickpilot db check`。成功时会打印库名、角色、服务端版本和迁移版本。当前迁移与目标相同就不需要升级。
+
+**重启电脑后**　这个实例由当前用户启动，没有注册为 Windows 服务。先查状态，只有未运行时才启动。结束开发后可按需停止。使用 [pg_ctl](https://www.postgresql.org/docs/current/app-pg-ctl.html) 管理此实例。
+
+```powershell
+$pgCtl = 'D:\PostgreSQL\18\pgsql\bin\pg_ctl.exe'
+$data = 'D:\PostgreSQL\18\data'
+& $pgCtl status -D $data
+if ($LASTEXITCODE -eq 3) {
+    & $pgCtl start -D $data -l "$data\server.log" -w
+}
+uv run --locked pickpilot db check
+```
+
+停止前先结束正在执行的任务，再在同一窗口执行 `& $pgCtl stop -D $data -m fast -w`。这个命令会断开该实例的连接并回滚尚未提交的事务。
+
+### 新环境初始化顺序
+
+本机已完成建库和迁移，不要重复执行建库脚本。
+
+1. 准备空的 PostgreSQL 实例。在维护库 `postgres` 中由管理员通过 psql 执行一次 [create_pickpilot.sql](scripts/postgres/create_pickpilot.sql)，创建登录角色和应用库。仅此步骤由启动方给 psql 子进程临时传入随机口令 `PICKPILOT_SETUP_PASSWORD`。脚本发现同名库或角色会停止。
+2. 在当前用户的 Windows 通用凭据中保存应用的完整 PostgreSQL 连接串。目标名称与 `credential_refs.database` 一致，口令字段存放连接串，格式为 `postgresql://用户:经URL编码的口令@主机:端口/库名`。管理凭据分开存放，应用只读取自己的凭据。
+3. 使用 `uv run --locked pickpilot db check` 核对目标。首次初始化或有新迁移时用 `uv run --locked pickpilot db upgrade`，Alembic 会按顺序执行尚未应用的迁移，包括 [首版迁移](migrations/versions/0001_m02.py)。不要直接运行迁移文件。降级会删除表和数据，仅在独立临时库中检验。
+4. `uv run --locked pickpilot db sql` 可以离线预览从空库开始的完整升级 SQL。预览不会连接数据库。在同一库中通过 Alembic 升级后，无需再执行导出的 SQL。
+
+### 从一次任务读懂 M02
+
+[服务入口](src/pickpilot/core/services.py) 用同一个配置快照装配连接池、队列、缓存和文件存储。下面的示例会写入当前连接的库。只想学习流程时，可运行 `uv run --locked pytest tests/unit/test_database.py -q`，它只写临时目录。
+
+```python
+from pickpilot.core.config import ConfigManager
+from pickpilot.core.services import open_services
+from pickpilot.core.tasks import TaskSpec
+
+async def handle_demo(ctx):
+    return f"demo/{ctx.lease.task_id}"  # 实际处理器会返回结果引用
+
+async def example():
+    snapshot = ConfigManager().reload()
+    async with open_services(snapshot) as services:
+        async with services.transaction() as work:
+            case = await work.cases.create("比较吸尘器")
+            run = await work.runs.create(case.id, inputs={"地面": "木地板"}, config=snapshot)
+            spec = TaskSpec(run.id, "demo", "wood-floor")
+            job = await services.tasks.enqueue_in(work.session, spec)
+
+        worker = services.worker("local", {"demo": handle_demo})
+        await worker.run_once()
+        print((await services.tasks.get(job)).status)
+```
+
+- [事务](src/pickpilot/core/database/transaction.py) 把选购、调研版本和任务一起提交。任何一步失败都会回滚。耗时查询在事务提交后交给 [Worker](src/pickpilot/core/tasks/worker.py)。`run_once()` 最多领取一项已注册类型的任务，结果按任务编号查询。
+- [队列](src/pickpilot/core/tasks/queue.py) 按任务依赖、优先级和并发限制分配租约。付费处理器应在发送前调用 `await ctx.mark_dispatched(request_id)`。如果已发送但结果不明，任务进入待核账，核对供应商回执后调用 `reconcile()`。普通请求也只有显式声明可安全重试时才自动重试。
+- [缓存](src/pickpilot/core/cache/service.py) 按选购、授权范围和查询内容复用结果，报价有单独的有效期。[文件存储](src/pickpilot/core/storage/service.py) 在授权过期后拒绝读取。业务层负责核验授权并分配授权标识，撤回授权时调用 `files.revoke()`。一个数据库使用一个专用媒体目录。
+- 常驻处理任务时调用 `await services.run_worker(worker_id, handlers, stop)`，`stop` 是 `asyncio.Event`。启动时和每隔 `storage.cleanup_interval_seconds` 秒检查过期文件与缓存。退出期间暂停物理清理，重启后补扫。单次执行 `run_once()` 和命令行检查都不会启动常驻进程。
+
 ## 离线开发检查
 
 ```powershell
 uv run --locked pytest -q
-uv run --locked ruff check src tests
-uv run --locked ruff format --check src tests
+uv run --locked ruff check src tests migrations
+uv run --locked ruff format --check src tests migrations
 uv run --locked mypy src
 ```
 
 [配置生命周期测试](tests/unit/test_config.py) 使用临时项目副本模拟冲突、文件写入失败和版本回退。[凭据测试](tests/unit/test_credentials.py) 使用模拟后端和内存中的 Windows 结构体。其他测试覆盖 [配置规则](tests/unit/test_schema.py) 和 [命令行](tests/unit/test_cli.py)。
+
+M02 离线用例在临时 SQLite 库中验证事务、版本、队列、缓存和文件权限。默认 `pytest` 只运行 `tests/unit`。
+
+[PostgreSQL 联调](tests/integration/test_postgres.py) 需要单独授权和本机管理员凭据别名。显式运行 `uv run --locked pytest tests/integration -q -s --pg-admin-ref 'PickPilot/PostgreSQL/127.0.0.1:5432/postgres'` 会在本机实例创建随机命名的临时库，以普通应用角色验证迁移、并发领取、失败回滚、连接池重建和待核账恢复，最后只删除本次创建的临时库。

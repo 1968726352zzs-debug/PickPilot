@@ -7,11 +7,17 @@
 runtime:  # 服务运行与后台任务
   host: null  # API 服务监听地址，个人使用时选择本机回环地址。
   port: null  # API 服务监听端口，填写可用的 TCP 端口号。
-  worker_concurrency: null  # 同时执行的调研任务数，填正整数。
-  media_concurrency: null  # 同时处理的媒体任务数，填正整数。
-  lease_seconds: null  # 后台任务的执行租约时长，单位为秒。
-  max_retries: null  # 可安全重试的请求最多追加几次尝试，0 表示不重试。
-  cache_ttl_seconds: null  # 普通查询结果可复用的时长，单位为秒。价格单独核对。
+  worker_concurrency: 2  # 普通调研任务的同时执行上限，填正整数，媒体任务单独计数。
+  media_concurrency: 1  # 同时处理的媒体任务数，填正整数。
+  lease_seconds: 60  # 后台任务的执行租约时长，单位为秒。
+  max_retries: 2  # 可安全重试的请求最多追加几次尝试，0 表示不重试。
+  cache_ttl_seconds: 3600  # 普通查询结果最长复用秒数，0 禁用复用。来源或授权更早过期时以较早时间为准。
+  heartbeat_seconds: 15  # 任务续约间隔，单位秒，须大于 0 且小于租约时长。
+  poll_seconds: 1  # 队列空闲及等待共享缓存时的轮询间隔，单位秒，须大于 0。
+  task_timeout_seconds: 300  # 单次后台任务执行的最长等待秒数，须大于 0。
+  retry_base_seconds: 1  # 安全重试的初始退避时间基数，单位秒，须大于 0。
+  retry_max_seconds: 30  # 安全重试的退避上限，单位秒，不能小于初始退避基数。
+  priority_aging_seconds: 60  # 等待多久提高一次队列调度优先级，单位秒，须大于 0。
 
 model:  # 模型选择及生成参数
   text: null  # 文本分析与建议生成所用的模型标识，按实际可用型号填写。
@@ -82,7 +88,7 @@ research:  # 调研深度、取样与时效
   ocr_engine: null  # 读取屏幕文字与商品图片所用的识别引擎标识。
   frame_interval_seconds: null  # 初次抽帧的间隔，单位为秒，须大于 0。
   event_window_seconds: null  # 关键动作前后各扩展的时间，单位为秒。
-  price_ttl_seconds: null  # 报价有效时长，单位为秒。活动过期和购买前仍须重新核价。
+  price_ttl_seconds: 300  # 报价有效时长，单位为秒。活动过期和购买前仍须重新核价。
   max_supplement_calls: null  # 每轮允许的额外补查次数，0 表示不追加查询。
 
 rag:  # 商品知识库的切分、检索和排序
@@ -120,15 +126,17 @@ logging:  # 运行日志、调研档案与性能跟踪
   external_tracing: null  # 是否允许外部追踪，须在用户另行授权和完成脱敏后才能发送。
 
 storage:  # 文件和数据库访问设置
-  media_dir: null  # 已获许可的媒体文件存放目录。
-  media_retention_days: null  # 已获许可的媒体资料最长保留天数，不能超过许可期限。
+  media_dir: .pickpilot/media  # 已获许可的媒体文件存放目录。
+  media_retention_days: 7  # 已获许可的媒体资料最长保留天数，不能超过许可期限。
+  cleanup_interval_seconds: 3600  # 常驻任务检查过期媒体与缓存的间隔，单位秒，填正整数。过期后立即禁止访问。
   log_dir: null  # 本地运行日志目录。
   export_dir: null  # 调研档案导出目录。
   history_dir: .pickpilot/history  # 配置快照目录，使用项目内相对路径。历史只保存凭据别名，修改目录后旧版本仍从原位置回滚。
-  db_pool_size: null  # 每个进程的数据库连接池容量，填正整数。
+  db_pool_size: 5  # 每个进程的数据库连接池容量，填正整数。
+  db_timeout_seconds: 10  # 连接数据库或从连接池取连接的等待上限，单位秒，须大于 0。
 
 credential_refs:  # 系统凭据管理器中的引用名称，禁止填写密钥、密码或连接串原文。
-  database: null  # 数据库连接凭据别名。
+  database: PickPilot/PostgreSQL/127.0.0.1:5432/PickPilot  # 数据库连接凭据别名。
   everyinfra: null  # EveryInfra 凭据别名。
   haina: null  # 海纳凭据别名。
   xmedi: null  # 极媒凭据别名。

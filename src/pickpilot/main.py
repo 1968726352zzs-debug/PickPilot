@@ -1,6 +1,7 @@
 """PickPilot 命令行。这里处理参数和显示，配置校验与文件读写统一交给 ConfigManager。"""
 
 import argparse
+import asyncio
 import sys
 from collections.abc import Iterator, Sequence
 
@@ -43,6 +44,13 @@ def _build_parser() -> argparse.ArgumentParser:
         type=_version_number,
         metavar="当前版本号",
         help="填写查看历史时确认的当前版本号，版本变化时停止回滚",
+    )
+    db = commands.add_parser("db", help="数据库连接检查、迁移和 SQL 预览")
+    db.set_defaults(action="database")
+    db.add_argument(
+        "operation",
+        choices=("check", "sql", "upgrade"),
+        help="检查连接、导出 SQL 或显式升级到最新结构",
     )
     return parser
 
@@ -98,7 +106,12 @@ def main(argv: Sequence[str] | None = None, *, manager: ConfigManager | None = N
     try:
         if manager is None:
             manager = ConfigManager()
-        if args.action == "check":
+        if args.action == "database":
+            # 延迟引入数据库组件。仅运行配置命令时不会初始化数据库引擎或连接。
+            from pickpilot.core.database.cli import database_command
+
+            asyncio.run(database_command(args.operation, manager))
+        elif args.action == "check":
             _print_check(manager, show_pending=args.pending)
         elif args.action == "reload":
             snapshot = manager.reload()

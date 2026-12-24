@@ -61,6 +61,29 @@ class RuntimeConfig(_ConfigSection):
     lease_seconds: PositiveNumber | None
     max_retries: ZeroOrMore | None
     cache_ttl_seconds: NonNegativeNumber | None
+    heartbeat_seconds: PositiveNumber | None
+    poll_seconds: PositiveNumber | None
+    task_timeout_seconds: PositiveNumber | None
+    retry_base_seconds: PositiveNumber | None
+    retry_max_seconds: PositiveNumber | None
+    priority_aging_seconds: PositiveNumber | None
+
+    @field_validator("heartbeat_seconds")
+    @classmethod
+    def heartbeat_before_expiry(cls, value: float | None, info: ValidationInfo) -> float | None:
+        # 心跳必须在租约到期之前续上，否则仍在处理的任务可能被其他执行器接管。
+        lease = info.data.get("lease_seconds")
+        if value is not None and lease is not None and value >= lease:
+            raise PydanticCustomError("config_rule", "心跳间隔必须小于 runtime.lease_seconds")
+        return value
+
+    @field_validator("retry_max_seconds")
+    @classmethod
+    def retry_window(cls, value: float | None, info: ValidationInfo) -> float | None:
+        base = info.data.get("retry_base_seconds")
+        if value is not None and base is not None and value < base:
+            raise PydanticCustomError("config_rule", "退避上限不能小于 runtime.retry_base_seconds")
+        return value
 
 
 class ModelConfig(_ConfigSection):
@@ -281,10 +304,12 @@ class LoggingConfig(_ConfigSection):
 class StorageConfig(_ConfigSection):
     media_dir: Text | None
     media_retention_days: Count | None
+    cleanup_interval_seconds: Count | None
     log_dir: Text | None
     export_dir: Text | None
     history_dir: Text | None
     db_pool_size: Count | None
+    db_timeout_seconds: PositiveNumber | None
 
 
 # 系统凭据别名可带路径分隔符。拦截常见的连接串、认证头、口令赋值和令牌前缀；
