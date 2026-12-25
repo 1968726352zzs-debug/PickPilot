@@ -47,6 +47,12 @@ def current(run_id: UUID) -> TraceContext | None:
     return value if value and value.run_id == run_id else None
 
 
+def in_worker_task() -> bool:
+    """按当前协程识别后台任务，避免误传其他轮的编号时丢失任务身份。"""
+    value = _current.get()
+    return value is not None and value.task_id is not None
+
+
 @contextmanager
 def span(
     run_id: UUID,

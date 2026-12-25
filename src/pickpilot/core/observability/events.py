@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from datetime import datetime, timedelta
+from decimal import Decimal, localcontext
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -23,15 +24,34 @@ from .privacy import redact
 from .tracing import current, span
 
 # 开发者显式提供的结构化摘要才可入档。正文、任意附加字段都不进入普通事件。
-_FIELDS = frozenset(
+# 路由决策随 model.proposed 写一次；effort 只是档位，不包含模型思考正文。
+_CACHE_ROUTE_FIELDS = frozenset(
+    "prompt_cache_mode cache_reason cache_ttl cache_breakpoints cache_prefix_tokens "
+    "cache_expected_reuses cache_waited".split()
+)
+_CACHE_REASONS = frozenset(
+    "implicit disabled unsupported unpriced short_prefix no_prefix low_reuse not_profitable "
+    "budget explicit profitable wait_timeout unconfirmed active unverified too_many "
+    "unsafe_prefix replay".split()
+)
+_CACHE_COSTS = ("cache_write_cost", "cache_read_cost", "estimated_input_cost", "estimated_savings")
+ROUTE_FIELDS = _CACHE_ROUTE_FIELDS | frozenset(
+    "task_kind role input_type image_count preferred_model model effort max_tokens "
+    "timeout_seconds temperature used_fallback reason config_version "
+    "estimated_input_tokens input_budget image_token_reserve context_stage context_version "
+    "context_pressure token_counter context_capacity layer_tokens omitted_turns omitted_evidence "
+    "batch_index batch_count batch_level omitted_count item_count".split()
+)
+_FIELDS = (ROUTE_FIELDS - _CACHE_ROUTE_FIELDS) | frozenset(
     """
 actor name provider model role template_version skill_version rule_version config_version
+common_template_version template_digest
 reason reason_code error_code evidence_ids excluded_ids task_kind parent_task_id dependencies
 worker_id attempt_number attempt_status elapsed_ms queue_ms first_token_ms input_tokens
 output_tokens receipt_id result_id cache_hit count before_count after_count truncated
 decision summary missing scope start_seq status_code media paid retry_count diagnostic_id
 tools message_count revision parent_run_id operation amount currency price_version step_id
-input_refs output_refs checkpoint_present product_id price_id file_id evidence_id
+input_token_delta input_refs output_refs checkpoint_present product_id price_id file_id evidence_id
 """.split()
 )
 _BODY_KEYS = {"messages", "arguments", "result", "response", "content", "tool_calls"}
@@ -44,6 +64,187 @@ def _size(data: Any) -> int:
 
 def _filter(data: Mapping[str, Any] | None, keys: set[str] | frozenset[str]) -> dict[str, Any]:
     return dict(redact({key: val for key, val in (data or {}).items() if key in keys}))
+
+
+def prompt_cache_usage(
+    total: object, cached: object, written: object
+) -> tuple[int | None, int | None]:
+    """回执和档案共用计数边界。部分缺失保留另一项，读写之和超出输入则两项都不可信。"""
+    if type(total) is not int or not 0 <= total < 2**63:
+        return None, None
+    read = cached if type(cached) is int and 0 <= cached <= total else None
+    write = written if type(written) is int and 0 <= written <= total else None
+    if read is not None and write is not None and read + write > total:
+        return None, None
+    return read, write
+
+
+def _cache_route(details: Mapping[str, Any]) -> dict[str, Any]:
+    # 前缀原文、缓存键和供应商对象不得进入路由日志；每个允许的字段都限制类型和值域。
+    route: dict[str, Any] = {}
+    reason = details.get("cache_reason")
+    if isinstance(reason, str) and reason in _CACHE_REASONS:
+        route["cache_reason"] = reason
+    if details.get("cache_ttl") in ("5m", "1h"):
+        route["cache_ttl"] = details["cache_ttl"]
+    if type(details.get("cache_waited")) is bool:
+        route["cache_waited"] = details["cache_waited"]
+    for name in ("cache_breakpoints", "cache_prefix_tokens", "cache_expected_reuses"):
+        value = details.get(name)
+        if (
+            type(value) is int
+            and 0 <= value < 2**63
+            and (name != "cache_breakpoints" or value <= 4)
+        ):
+            route[name] = value
+    return route
+
+
+def _cache_metrics(details: Mapping[str, Any]) -> dict[str, Any]:
+    total = details.get("input_tokens")
+    read, write = prompt_cache_usage(
+        total, details.get("cached_input_tokens"), details.get("cache_write_tokens")
+    )
+    # 显式缓存的缺项不能按零补齐；历史隐式响应仅需输入总量与读取量。
+    explicit = details.get("prompt_cache_mode") == "explicit"
+    ordinary = ratio = None
+    if type(total) is int and read is not None and (not explicit or write is not None):
+        ordinary = total - read - (write or 0)
+        ratio = read / total if total else None
+    metrics: dict[str, Any] = {
+        "cached_input_tokens": read,
+        "uncached_input_tokens": ordinary,
+        "cache_hit_ratio": ratio,
+    }
+    if explicit or write is not None:
+        metrics["cache_write_tokens"] = write
+    return metrics
+
+
+def _cache_costs(details: Mapping[str, Any]) -> dict[str, str | None]:
+    # 网关传入 Decimal。回看时只接收此前保存的十进制文本，兼容旧档案缺少费用。
+    values = details.get("cache_costs")
+    result: dict[str, str | None] = {}
+    for name in _CACHE_COSTS:
+        amount = values.get(name) if isinstance(values, Mapping) else details.get(name)
+        if (
+            values is None
+            and isinstance(amount, str)
+            and re.fullmatch(r"-?[0-9]+(?:\.[0-9]+)?", amount)
+        ):
+            amount = Decimal(amount)
+        # 写入溢价可能造成负节省；其余估算金额只能是非负数。
+        valid = (
+            isinstance(amount, Decimal)
+            and amount.is_finite()
+            and (name == "estimated_savings" or amount >= 0)
+        )
+        result[name] = format(amount, "f") if valid else None
+    return result
+
+
+def _event_details(kind: str, details: Mapping[str, Any] | None) -> dict[str, Any]:
+    clean = _filter(details, _FIELDS)
+    if not details or kind not in ("model.proposed", "model.response"):
+        return clean
+    if details.get("prompt_cache_mode") in ("implicit", "explicit"):
+        clean["prompt_cache_mode"] = details["prompt_cache_mode"]
+    if kind == "model.proposed":
+        clean.update(_cache_route(details))
+        return clean
+    # 统计只用原始计数重新计算，忽略外部传入的比例和普通输入量。
+    clean.update(_cache_metrics(details))
+    if (
+        clean.get("prompt_cache_mode") == "explicit"
+        or details.get("cache_costs") is not None
+        or any(name in details for name in _CACHE_COSTS)
+    ):
+        clean.update(_cache_costs(details))
+    return clean
+
+
+def _add_cost(previous: str, amount: str) -> str:
+    # 两个定点文本的总长度足以容纳整数、小数位与进位，避免外层 Decimal 精度截断金额。
+    with localcontext() as ctx:
+        ctx.prec = len(previous) + len(amount) + 1
+        return format(Decimal(previous) + Decimal(amount), "f")
+
+
+def prompt_cache_summary(events: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
+    """按可核对的输入量加权。整次复用没有发起模型请求，不能算作缓存读取。"""
+    known = unknown = total = cached = ordinary = 0
+    reads = writes = read_tokens = write_tokens = priced = 0
+    has_read = has_write = extended = False
+    currencies: dict[str, dict[str, Any]] = {}
+    for event in events:
+        if event.get("kind") != "model.response":
+            continue
+        details = event.get("details")
+        if not isinstance(details, Mapping):
+            unknown += 1
+            continue
+        usage = _cache_metrics(details)
+        read, write = usage["cached_input_tokens"], usage.get("cache_write_tokens")
+        # 有的供应商只给出读或写。分项展示这些观测，完整输入和比例只采用两项可核对的样本。
+        if read is not None:
+            has_read = True
+            reads += int(read > 0)
+            read_tokens += read
+        if write is not None:
+            has_write = True
+            writes += int(write > 0)
+            write_tokens += write
+        if usage["uncached_input_tokens"] is None:
+            unknown += 1
+        else:
+            known += 1
+            total += details["input_tokens"]
+            cached += read
+            ordinary += usage["uncached_input_tokens"]
+        # 无显式缓存、无额外费用的旧时间线保持原汇总格式。
+        if (
+            "cache_write_tokens" not in usage
+            and details.get("cache_costs") is None
+            and not any(name in details for name in _CACHE_COSTS)
+        ):
+            continue
+        extended = True
+        currency = details.get("currency")
+        costs = _cache_costs(details)
+        if (
+            usage["uncached_input_tokens"] is None
+            or not isinstance(currency, str)
+            or not re.fullmatch("[A-Z]{3}", currency)
+            or None in costs.values()
+        ):
+            continue
+        group = currencies.setdefault(currency, {"known_responses": 0})
+        group["known_responses"] += 1
+        priced += 1
+        for name, amount in costs.items():
+            assert amount is not None
+            group[name] = _add_cost(group.get(name, "0"), amount)
+
+    summary: dict[str, Any] = {
+        "known_responses": known,
+        "unknown_responses": unknown,
+        "input_tokens": total if known else None,
+        "cached_input_tokens": cached if known else None,
+        "uncached_input_tokens": ordinary if known else None,
+        "cache_hit_ratio": cached / total if total else None,
+    }
+    if extended:
+        summary.update(
+            cache_write_tokens=total - cached - ordinary if known and has_write else None,
+            reported_read_tokens=read_tokens if has_read else None,
+            reported_write_tokens=write_tokens if has_write else None,
+            cache_read_responses=reads if has_read else None,
+            cache_write_responses=writes if has_write else None,
+            known_cost_responses=priced,
+            unknown_cost_responses=known + unknown - priced,
+            costs_by_currency=currencies,
+        )
+    return summary
 
 
 async def _lock(session: AsyncSession, run_id: UUID) -> RunStream:
@@ -156,7 +357,7 @@ async def append_event(
         with span(run_id, kind, task_id=task_id, attempt_id=attempt_id, call_id=call_id) as local:
             ctx = local
     now = utcnow()
-    clean = _filter(details, _FIELDS)
+    clean = _event_details(kind, details)
     captured, state, expires = _capture(config, stream, kind, body, body_allowed is True, now)
     stream.last_seq += 1
     row = RunEvent(
@@ -216,7 +417,7 @@ def _view(row: RunEvent, stream: RunStream, config: ProjectConfig, now: datetime
         "parent_span_id": row.parent_span_id,
         "occurred_at": row.occurred_at.isoformat(),
         "recorded_at": row.recorded_at.isoformat(),
-        "details": _filter(row.details, _FIELDS),
+        "details": _event_details(row.kind, row.details),
         "body_state": state,
         "body": _filter(row.body, _BODY_KEYS) if state == "captured" else None,
         "body_expires_at": deadline.isoformat() if state == "captured" and deadline else None,

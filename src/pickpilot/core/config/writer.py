@@ -18,6 +18,7 @@ from pickpilot.core.config.loader import (
     validate_config,
     yaml_codec,
 )
+from pickpilot.core.config.schema import PriceTier
 from pickpilot.core.exceptions import ConfigConflictError, ConfigError
 
 
@@ -34,13 +35,57 @@ def fields(model: BaseModel, prefix: str = "") -> dict[str, Any]:
     return result
 
 
+def _fill_context_defaults(tree: CommentedMap, context: BaseModel) -> None:
+    """旧 YAML 只读时保持原样。首次实际保存时补齐缺少的参数和对应中文说明。"""
+    for name, field in type(context).model_fields.items():
+        value = getattr(context, name)
+        if name not in tree:
+            # 原文件可能写成 prompt_cache: {}。用分行格式给每个新增字段保留同行说明。
+            tree.fa.set_block_style()
+            tree[name] = CommentedMap() if isinstance(value, BaseModel) else value
+            tree.yaml_add_eol_comment(field.description, key=name)
+        if isinstance(value, BaseModel):
+            # 嵌套配置按固定字段补全，避免把 Pydantic 对象直接交给 YAML 序列化。
+            _fill_context_defaults(tree[name], value)
+
+
+def _price_table(before: CommentedMap, value: dict[str, list[PriceTier]]) -> CommentedMap:
+    """按模型名和档位上限保留现有说明。新档位从配置定义生成带注释的 YAML 节点。"""
+    if not value:
+        return CommentedMap()
+    # 空映射原来写成 {}。改成分行格式，方便为每个档位单独写明单位和边界。
+    table = before or CommentedMap()
+    for name in set(table) - value.keys():
+        del table[name]
+    for name, tiers in value.items():
+        if name not in table:
+            table[name] = CommentedSeq()
+            table.yaml_add_eol_comment("按单次输入 Token 数选档，币种和版本见 budget。", key=name)
+        existing = {row["up_to"]: row for row in table[name]}
+        rows = CommentedSeq()
+        for tier in tiers:
+            row = existing.get(tier.up_to, CommentedMap())
+            for key, field in PriceTier.model_fields.items():
+                amount = getattr(tier, key)
+                if key not in row:
+                    row[key] = amount
+                    row.yaml_add_eol_comment(field.description, key=key)
+                elif row[key] != amount:
+                    row[key] = amount
+            rows.append(row)
+        table[name] = rows
+    return table
+
+
 def _set_field(tree: CommentedMap, path: str, value: Any) -> None:
     """修改一项已通过校验的值。只在可编辑树上操作，运行中的快照不会受到影响。"""
     *parents, key = path.split(".")
     for parent in parents:
         tree = tree[parent]
     before = tree[key]
-    if isinstance(before, CommentedSeq):
+    if path == "model.context.prices":
+        tree[key] = _price_table(before, value)
+    elif isinstance(before, CommentedSeq):
         # 来源条件重新排序时，注释必须跟随条件本身，否则中文说明会与真实规则对不上。
         notes = {item: before.ca.items[i] for i, item in enumerate(before) if i in before.ca.items}
         updated = CommentedSeq(value)
@@ -54,6 +99,11 @@ def _set_field(tree: CommentedMap, path: str, value: Any) -> None:
                 updated.yaml_add_eol_comment("此项额外条件也必须满足，才能发起补查。", key=i)
         tree[key] = updated
     elif isinstance(before, CommentedMap):
+        if not value:
+            # 回滚到旧版的空映射时，原分组首行注释还可能挂在子节点上。
+            # 换用空节点，只保留父字段的同行说明，避免 YAML 把 {} 写到顶层。
+            tree[key] = CommentedMap()
+            return
         if not before:
             before.fa.set_flow_style()
         for name in set(before) - set(value):
@@ -79,6 +129,7 @@ def prepare_update(document: ConfigDocument, changes: Mapping[str, Any]) -> Conf
     validated = validate_config(desired)
     if validated == document.config:
         return document
+    _fill_context_defaults(document.tree["model"]["context"], document.config.model.context)
     for path, value in fields(validated).items():
         if existing[path] != value:
             _set_field(document.tree, path, value)

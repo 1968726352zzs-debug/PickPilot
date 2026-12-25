@@ -3,6 +3,7 @@
 import json
 import os
 from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
 from pathlib import Path
 from threading import Barrier
 
@@ -10,6 +11,7 @@ import pytest
 
 from pickpilot.core.config import ConfigManager
 from pickpilot.core.config.loader import parse_document, yaml_codec
+from pickpilot.core.config.schema import PromptCacheConfig
 from pickpilot.core.exceptions import ConfigConflictError, ConfigError
 
 PROJECT = Path(__file__).resolve().parents[2]
@@ -291,3 +293,308 @@ def test_rollback_recovers_removed_custom_condition(manager: ConfigManager) -> N
     assert restored.config.sources.supplement.requireAll == extra
     assert "custom_check" in manager.path.read_text(encoding="utf-8")
     assert manager.check() == restored.config
+
+
+def test_model_route_edits_are_versioned(manager: ConfigManager) -> None:
+    # 同时修改任务默认档位和执行上限，确认回滚后旧路由能原样复现。
+    original = manager.reload()
+    level = original.config.model.routing.tasks.review_analysis
+    chosen = "low" if level != "low" else "high"
+    saved = manager.save(
+        {
+            "model.routing.tasks.review_analysis": chosen,
+            "model.routing.low.max_tokens": 2001,
+        },
+        expected_version=original.version,
+    )
+    assert saved.config.model.routing.tasks.review_analysis == chosen
+    assert manager.check().model.routing.low.max_tokens == 2001
+    with pytest.raises(ConfigError):
+        manager.preview(
+            {"model.routing.tasks.review_analysis": "invalid"}, expected_version=saved.version
+        )
+    restored = manager.rollback(original.version, expected_version=saved.version)
+    assert restored.config.model.routing == original.config.model.routing
+
+
+def _write_fixture_snapshot(root: Path, data: dict[str, object]) -> Path:
+    # 只改临时项目的第一版快照，同时更新索引摘要，以便真正走进回滚兼容和字段校验。
+    snapshot = root / ".pickpilot/history/pickpilot-config-v00000001.json"
+    index = root / ".pickpilot/versions/00000001.json"
+    raw = json.dumps(data).encode()
+    entry = json.loads(index.read_bytes())
+    entry["snapshot_digest"] = sha256(raw).hexdigest()
+    snapshot.write_bytes(raw)
+    index.write_text(json.dumps(entry), encoding="utf-8")
+    return snapshot
+
+
+@pytest.mark.parametrize(
+    ("old_versions", "expected"),
+    [
+        ({}, {}),
+        ({"common": "v1", "general": "v1"}, {"common": "v1", "general": "v1", "context": "v2"}),
+        ({"general": "v1", "context": "v3"}, {"general": "v1", "context": "v3"}),
+    ],
+)
+def test_rollback_legacy_context_uses_current_policy_only_for_missing_values(
+    manager: ConfigManager,
+    tmp_path: Path,
+    old_versions: dict[str, str],
+    expected: dict[str, str],
+) -> None:
+    first = manager.reload()
+    old = first.config.model_dump(mode="json")
+    del old["model"]["context"]
+    old["agent"]["prompt_versions"] = old_versions
+    current = manager.save(
+        {
+            "runtime.port": 8765,
+            "model.context.max_calls": 8,
+            "agent.prompt_versions": {**first.config.agent.prompt_versions, "context": "v2"},
+        },
+        expected_version=first.version,
+    )
+    snapshot = _write_fixture_snapshot(tmp_path, old)
+    before = snapshot.read_bytes()
+
+    # 用新进程模拟命令行回滚，不能依赖内存中已有 current 快照。
+    restored = ConfigManager(tmp_path).rollback(first.version, expected_version=current.version)
+    assert restored.config.runtime.port is None
+    # 历史币种和版本不能借用当前价格，也不能继承当前的显式缓存策略。
+    expected_context = current.config.model.context.model_copy(
+        update={"prices": {}, "prompt_cache": PromptCacheConfig(mode="implicit")}
+    )
+    assert restored.config.model.context == expected_context
+    assert restored.config.agent.prompt_versions == expected
+    assert manager.check() == restored.config
+    assert snapshot.read_bytes() == before
+
+
+@pytest.mark.parametrize("context", [None, {}, {"max_calls": 1}])
+def test_rollback_rejects_invalid_context_instead_of_filling_partial_policy(
+    manager: ConfigManager, tmp_path: Path, context: object
+) -> None:
+    first = manager.reload()
+    old = first.config.model_dump(mode="json")
+    old["model"]["context"] = context
+    _write_fixture_snapshot(tmp_path, old)
+    before = manager.path.read_bytes()
+    with pytest.raises(ConfigError, match=r"model\.context"):
+        manager.rollback(first.version, expected_version=first.version)
+    assert manager.current is first
+    assert manager.path.read_bytes() == before
+    assert len(manager.history()) == 1
+
+
+def test_context_save_and_rollback_restore_versioned_values(manager: ConfigManager) -> None:
+    first = manager.reload()
+    for field in ("reserve_tokens", "image_tokens", "max_calls"):
+        with pytest.raises(ConfigError, match=field):
+            manager.preview({f"model.context.{field}": True}, expected_version=first.version)
+    changed = manager.save(
+        {
+            "model.context.reserve_tokens": 100,
+            "model.context.image_tokens": 500,
+            "model.context.max_calls": 10,
+            "agent.prompt_versions": {**first.config.agent.prompt_versions, "context": "v2"},
+        },
+        expected_version=first.version,
+    )
+    saved = manager.check()
+    assert saved.model.context.reserve_tokens == 100
+    assert saved.model.context.image_tokens == 500
+    assert saved.model.context.max_calls == 10
+    assert saved.agent.prompt_versions["context"] == "v2"
+    restored = manager.rollback(first.version, expected_version=changed.version)
+    assert restored.config == manager.check() == first.config
+
+
+# 合成价表中以小数点区分模型版本，配置服务仍应把整张表当成一个可编辑字段。
+_PRICE_PATH = "model.context.prices"
+_TIER = {"up_to": 200, "input_per_million": 1, "output_per_million": 2}
+
+
+def test_legacy_context_yaml_gets_defaults_on_save_only(manager: ConfigManager) -> None:
+    yaml = yaml_codec()
+    tree = yaml.load(manager.path)
+    new_keys = ("target_ratio", "pressure_ratio", "recent_tokens", "prompt_cache", "prices")
+    for key in new_keys:
+        tree["model"]["context"].pop(key, None)
+    with manager.path.open("w", encoding="utf-8") as handle:
+        yaml.dump(tree, handle)
+    before = manager.path.read_bytes()
+    first = manager.reload()
+    policy = first.config.model.context
+    assert (policy.target_ratio, policy.pressure_ratio) == (0.6, 0.8)
+    assert policy.recent_tokens is None and policy.prices == {}
+    assert policy.prompt_cache.mode == "implicit"
+    assert manager.path.read_bytes() == before
+
+    prices = {"model.1": [_TIER]}
+    changes = {"model.context.recent_tokens": 0, _PRICE_PATH: prices}
+    assert manager.preview(changes, expected_version=first.version) == tuple(changes)
+    assert manager.path.read_bytes() == before
+    saved = manager.save(changes, expected_version=first.version)
+    assert saved.config.model.context.recent_tokens == 0
+    assert saved.config.model.context.prompt_cache.mode == "implicit"
+    assert saved.config.model.context.prices["model.1"][0].model_dump(exclude_none=True) == _TIER
+    assert set(new_keys) <= yaml.load(manager.path)["model"]["context"].keys()
+    assert manager.reload().config == saved.config
+    cleared = manager.rollback(first.version, expected_version=saved.version)
+    assert manager.check() == cleared.config == first.config
+    restored = manager.rollback(saved.version, expected_version=cleared.version)
+    assert manager.check() == restored.config == saved.config
+
+
+def test_price_table_preserves_user_notes_and_requires_units(manager: ConfigManager) -> None:
+    first = manager.reload()
+    manager.save({_PRICE_PATH: {"model.1": [_TIER]}}, expected_version=first.version)
+    lines = manager.path.read_text(encoding="utf-8").splitlines()
+    index = next(i for i, line in enumerate(lines) if line.strip().startswith("- up_to: 200"))
+    note = "# 我的第二档说明"
+    lines[index] = lines[index].split("#", 1)[0] + note
+    manager.path.write_text("\n".join(lines), encoding="utf-8")
+    edited = manager.reload()
+
+    # 前面插入新档位后，原说明继续跟随上限 200，不能错绑到列表第一项。
+    tiers = [{**_TIER, "up_to": 100}, {**_TIER, "output_per_million": 2.5}]
+    saved = manager.save(
+        {_PRICE_PATH: {"model.1": tiers, "model-2": [_TIER]}}, expected_version=edited.version
+    )
+    assert manager.check() == saved.config
+    lines = manager.path.read_text(encoding="utf-8").splitlines()
+    assert "up_to: 200" in next(line for line in lines if note in line)
+    index = next(i for i, line in enumerate(lines) if line.strip().startswith("input_per_million:"))
+    lines[index] = lines[index].split("#", 1)[0] + "# English only"
+    manager.path.write_text("\n".join(lines), encoding="utf-8")
+    with pytest.raises(ConfigError, match="prices.*input_per_million.*中文注释"):
+        manager.reload()
+    assert manager.current is saved
+
+
+@pytest.mark.parametrize("has_context", [False, True])
+def test_legacy_context_rollback_never_relabels_current_rates(
+    manager: ConfigManager, tmp_path: Path, has_context: bool
+) -> None:
+    first = manager.reload()
+    old = first.config.model_dump(mode="json")
+    if has_context:
+        old["model"]["context"] = {"reserve_tokens": 12, "image_tokens": 20, "max_calls": 3}
+    else:
+        del old["model"]["context"]
+    old["budget"].update(currency="USD", pricing_version="fixture-old")
+    snapshot = _write_fixture_snapshot(tmp_path, old)
+    before = snapshot.read_bytes()
+    current = manager.save(
+        {
+            "model.context.max_calls": 9,
+            "model.context.target_ratio": 0.5,
+            "model.context.pressure_ratio": 0.7,
+            "model.context.recent_tokens": 24,
+            "model.context.prompt_cache.mode": "explicit",
+            "model.context.prompt_cache.ttl": "1h",
+            _PRICE_PATH: {"model.1": [_TIER]},
+            "budget.currency": "CNY",
+            "budget.pricing_version": "fixture-current",
+        },
+        expected_version=first.version,
+    )
+    restored = ConfigManager(tmp_path).rollback(first.version, expected_version=current.version)
+    context = restored.config.model.context
+    assert context.max_calls == (3 if has_context else 9)
+    assert (context.target_ratio, context.pressure_ratio, context.recent_tokens) == (0.5, 0.7, 24)
+    assert restored.config.budget.pricing_version == "fixture-old"
+    assert restored.config.budget.currency == "USD"
+    assert context.prices == {}
+    assert context.prompt_cache == PromptCacheConfig(mode="implicit")
+    assert manager.check() == restored.config
+    assert snapshot.read_bytes() == before
+
+
+def test_cache_policy_and_tier_notes_survive_edit_and_rollback(manager: ConfigManager) -> None:
+    # 模拟用户只添加了空分组。首次保存需要把它展开，补齐所有子字段和中文说明。
+    yaml = yaml_codec()
+    tree = yaml.load(manager.path)
+    tree["model"]["context"].update(prompt_cache={}, prices={})
+    with manager.path.open("w", encoding="utf-8") as handle:
+        yaml.dump(tree, handle)
+    first = manager.reload()
+    policy = first.config.model.context.prompt_cache
+    assert policy == PromptCacheConfig()
+    tier = {
+        **_TIER,
+        "implicit_read_per_million": 0.3,
+        "cache_read_per_million": 0.2,
+        "cache_write_5m_per_million": 1.2,
+        "cache_write_1h_per_million": 2.4,
+    }
+    changes = {
+        "model.context.prompt_cache.mode": "explicit",
+        "model.context.prompt_cache.ttl": "1h",
+        "model.context.prompt_cache.min_prefix_tokens": 2048,
+        "model.context.prompt_cache.min_reuses": 3,
+        "model.context.prompt_cache.wait_seconds": 0,
+        "model.context.prompt_cache.max_entries": 16,
+        _PRICE_PATH: {"model.1": [tier]},
+    }
+    assert manager.preview(changes, expected_version=first.version) == tuple(changes)
+    saved = manager.save(changes, expected_version=first.version)
+    context = manager.reload().config.model.context
+    assert context == saved.config.model.context
+    assert context.prices["model.1"][0].model_dump() == tier
+    assert context.prompt_cache == PromptCacheConfig(
+        mode="explicit",
+        ttl="1h",
+        min_prefix_tokens=2048,
+        min_reuses=3,
+        wait_seconds=0,
+        max_entries=16,
+    )
+
+    lines = manager.path.read_text(encoding="utf-8").splitlines()
+    key = "cache_write_1h_per_million:"
+    index = next(i for i, line in enumerate(lines) if line.strip().startswith(key))
+    note = "# 本地核过的一小时单价"
+    lines[index] = lines[index].partition("#")[0] + note
+    manager.path.write_text("\n".join(lines), encoding="utf-8")
+    edited = manager.reload()
+    # 只给普通输入、输出价时须清空四个可选费率。恢复价格时仍保留当前文件的手工备注。
+    changed = manager.save(
+        {"model.context.prompt_cache.mode": "implicit", _PRICE_PATH: {"model.1": [_TIER]}},
+        expected_version=edited.version,
+    )
+    assert changed.config.model.context.prices["model.1"][0].model_dump(exclude_none=True) == _TIER
+    restored = manager.rollback(saved.version, expected_version=changed.version)
+    assert manager.check() == restored.config == saved.config
+    assert note in manager.path.read_text(encoding="utf-8")
+
+    # 对缺少中文注释的嵌套费率给出字段路径，不能发布这次手工改动。
+    text = manager.path.read_text(encoding="utf-8").replace(note, "# English only")
+    manager.path.write_text(text, encoding="utf-8")
+    with pytest.raises(ConfigError, match="prices.*cache_write_1h_per_million.*中文注释"):
+        manager.reload()
+    assert manager.current is restored
+
+
+def test_pre_cache_snapshot_keeps_base_rates_only(manager: ConfigManager, tmp_path: Path) -> None:
+    first = manager.reload()
+    old = first.config.model_dump(mode="json")
+    del old["model"]["context"]["prompt_cache"]
+    old["model"]["context"]["prices"] = {"model.1": [_TIER]}
+    snapshot = _write_fixture_snapshot(tmp_path, old)
+    before = snapshot.read_bytes()
+    current = manager.save(
+        {
+            "model.context.prompt_cache.mode": "explicit",
+            _PRICE_PATH: {"model.1": [{**_TIER, "cache_write_5m_per_million": 1.5}]},
+        },
+        expected_version=first.version,
+    )
+    # 同名模型、相同档位的旧价表仍应准确恢复，不能保留当时未配置的写入费率。
+    restored = ConfigManager(tmp_path).rollback(first.version, expected_version=current.version)
+    policy = restored.config.model.context
+    assert policy.prompt_cache.mode == "implicit"
+    assert policy.prices["model.1"][0].model_dump(exclude_none=True) == _TIER
+    assert manager.check() == restored.config
+    assert snapshot.read_bytes() == before

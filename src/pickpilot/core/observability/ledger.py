@@ -362,6 +362,16 @@ class CostLedger:
             session.expunge(record)
             return record
 
+    async def has_request(self, run_id: UUID, request_id: str) -> bool:
+        """仅用于跳过重复请求的本地准备工作。并发下是否允许发送仍由 reserve 原子判断。"""
+        async with self._transaction() as session:
+            existing = await session.scalar(
+                select(CallReceipt.id).where(
+                    CallReceipt.run_id == run_id, CallReceipt.request_hash == _hash(request_id)
+                )
+            )
+            return existing is not None
+
     async def pending(self, run_id: UUID) -> list[CallReceipt]:
         async with self._transaction() as session:
             await _run_status(session, run_id)
@@ -379,3 +389,52 @@ class CostLedger:
     async def summary(self, run_id: UUID) -> dict[str, Any]:
         async with self._transaction() as session:
             return await cost_summary(session, run_id)
+
+    async def available_budget(
+        self,
+        run_id: UUID,
+        *,
+        currency: str,
+        pricing_version: str,
+        minimum_total: Decimal = Decimal(0),
+    ) -> Decimal:
+        """只读预览下一次调用的费用上限。实际发送仍须由 reserve 检查授权并加锁预留。"""
+        if not isinstance(currency, str) or not re.fullmatch("[A-Z]{3}", currency):
+            raise BillingError("请提供三位大写核算币种代码")
+        _hash(pricing_version)  # 与预留使用同样的版本标识校验，预览不落回执。
+        # summary 已校验调研存在，并在同一份回执中排除了缓存和重复扣费。
+        summary = await self.summary(run_id)
+        if summary["currency"] is not None and summary["currency"] != currency:
+            raise BillingError("同一轮调研必须使用同一核算币种")
+        try:
+            policy = self._budget() if callable(self._budget) else self._budget
+        except Exception:
+            raise BillingError("无法确认最新预算") from None
+        if not isinstance(policy, BudgetConfig):
+            raise BillingError("无法确认最新预算")
+        # 用零金额只校验计价依据和限额配置。预算下调至低于实付时，预览应返回零。
+        _validate_budget(policy, currency, pricing_version, Decimal(0), Decimal(0))
+        call_limit = Decimal(str(policy.max_cost_per_call))
+        run_limit = Decimal(str(policy.max_cost_per_run))
+        # 尚无实付时 actual 可能为空，所有待核账金额仍按原预留占用。
+        actual = Decimal(summary["actual"]) if summary["actual"] is not None else Decimal(0)
+        used = _sum((actual, Decimal(summary["pending_estimate"])))
+        # 分批至少要完成所有必需批次及一次汇总。已知总额不够时，先于第一批拒绝。
+        # 这只是预检，不占用余额。并发消费或后续摘要增加时仍逐次复核。
+        if _money(minimum_total) and _sum((used, minimum_total)) > run_limit:
+            raise BillingError("整轮余额不足以完成最少批次和汇总，未开始分批")
+        if used >= run_limit or call_limit == 0:
+            return Decimal(0)
+        # copy_negate 保留全部有效位，减法与预留一样禁止静默舍入。
+        return min(call_limit, _sum((run_limit, used.copy_negate())))
+
+    async def request_estimate(self, run_id: UUID, request_id: str) -> Decimal | None:
+        """按原请求读取预留金额。零元也有回执，仅未找到对应请求时返回 None。"""
+        async with self._transaction() as session:
+            await _run_status(session, run_id)
+            # 重试沿用原估算，避免实付或剩余额度变化导致参数冲突。是否可发送仍由预留判断。
+            return await session.scalar(
+                select(CallReceipt.estimate).where(
+                    CallReceipt.run_id == run_id, CallReceipt.request_hash == _hash(request_id)
+                )
+            )

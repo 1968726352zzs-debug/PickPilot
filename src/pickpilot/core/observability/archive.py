@@ -22,7 +22,7 @@ from pickpilot.core.storage.models import FileRecord
 from pickpilot.core.tasks.models import ResearchTask, TaskAttempt, TaskDependency
 
 from .archive_files import ExportStore, Package
-from .events import set_diagnostics, timeline
+from .events import prompt_cache_summary, set_diagnostics, timeline
 from .ledger import cost_summary
 from .privacy import redact, safe_text
 
@@ -261,10 +261,44 @@ def _filter_events(events: list[Row], evidence: list[Row], scope: str | None) ->
     return deadlines
 
 
+def _cache_report(cache: Row) -> list[str]:
+    # 统计范围与可见时间线一致。只有一项读写计数时仍能回看该项，但不参与命中率。
+    ratio = cache["cache_hit_ratio"]
+    percentage = "未知" if ratio is None else f"{ratio:.2%}"
+    cached = cache["cached_input_tokens"]
+    cached_text = "未知" if cached is None else f"{cached} / {cache['input_tokens']}"
+    lines = [
+        f"- 命中输入 Token / 已知输入 Token　{cached_text}　命中率 {percentage}",
+        f"- 已报告 {cache['known_responses']} 次　用量未知 {cache['unknown_responses']} 次",
+    ]
+    if "costs_by_currency" not in cache:
+        return lines
+
+    def observed(name: str) -> str:
+        return "未知" if cache[name] is None else str(cache[name])
+
+    lines.extend(
+        [
+            f"- 已报告读取 {observed('cache_read_responses')} 次，共 {observed('reported_read_tokens')} Token",
+            f"- 已报告写入 {observed('cache_write_responses')} 次，共 {observed('reported_write_tokens')} Token",
+            f"- 可估算费用 {cache['known_cost_responses']} 次　费用未知 {cache['unknown_cost_responses']} 次",
+        ]
+    )
+    # 币种来自已校验的三位代码。成本只汇总可核对的请求，不用本地估算覆盖账本实付。
+    for currency, group in sorted(cache["costs_by_currency"].items()):
+        lines.append(
+            f"- {currency}（{group['known_responses']} 次）　估算输入费用 {group['estimated_input_cost']}"
+            f"　其中读取 {group['cache_read_cost']}、写入 {group['cache_write_cost']}"
+            f"　预计节省 {group['estimated_savings']}"
+        )
+    return lines
+
+
 def _report(
     run: ResearchRun,
     events: list[Row],
     costs: Row,
+    cache: Row,
     tasks: list[Row],
     evidence: list[Row],
     decision: Row,
@@ -283,8 +317,11 @@ def _report(
         "",
         "## 费用与用量",
         f"- 实付 {metric('actual')}　估算 {metric('estimated')}　币种 {metric('currency')}",
-        f"- 待核账 {metric('pending')}　缓存命中 {metric('cache_hits')}　已扣款 {metric('charged_calls')} 次",
+        f"- 待核账 {metric('pending')}　整次结果复用 {metric('cache_hits')}　已扣款 {metric('charged_calls')} 次",
         f"- 输入 Token {metric('input_tokens')}　输出 Token {metric('output_tokens')}",
+        "",
+        "## 模型上下文缓存（可见时间线）",
+        *_cache_report(cache),
         "",
         "## 任务和执行记录",
     ]
@@ -380,7 +417,9 @@ async def _render(
         gaps.append("存在待核账请求，实付金额可能不完整")
     if any(t["status"] == "failed" for t in tasks):
         gaps.append("存在失败任务，详见执行记录")
-    report = _report(run, events, costs, tasks, evidence, decision, gaps)
+    # 供应商复用了部分输入计算，本次调用仍计费；单独统计，不与账本的整次复用混用。
+    cache = prompt_cache_summary(events)
+    report = _report(run, events, costs, cache, tasks, evidence, decision, gaps)
     manifest = {
         "case_id": run.case_id,
         "run_id": run.id,
@@ -388,6 +427,7 @@ async def _render(
         "config_version": run.config_version,
         "events": len(events),
         "costs": costs,
+        "prompt_cache": cache,
         "gaps": gaps,
         "body_from_seq": next((e["seq"] for e in events if e.get("body") is not None), None),
         "offline_view": True,

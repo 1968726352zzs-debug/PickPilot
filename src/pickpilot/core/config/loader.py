@@ -104,25 +104,39 @@ def validate_config(values: Any) -> ProjectConfig:
         raise ConfigError("配置校验失败\n" + "\n".join(problems)) from None
 
 
+def _check_note(tree: CommentedMap, key: str, lines: list[str], path: str) -> None:
+    # 只检查 YAML 解析器识别出的注释，字符串值里的“# 中文”不能冒充说明。
+    line, _ = tree.lc.key(key)
+    comment = tree.ca.items.get(key)
+    token = comment[2] if comment else None
+    if (
+        not token
+        or token.start_mark.line != line
+        or not re.search(r"[\u4e00-\u9fff]", lines[line][token.start_mark.column :])
+    ):
+        raise ConfigError(f"{path}　第 {line + 1} 行需要同行中文注释")
+
+
 def _check_comments(
     tree: CommentedMap, model: BaseModel, lines: list[str], prefix: str = ""
 ) -> None:
-    """检查固定参数的中文说明。字典里的自定义角色名等用户数据沿用父字段说明。"""
+    """检查固定参数和各模型价表的说明。自定义角色名等用户数据沿用父字段说明。"""
     for key in type(model).model_fields:
+        # 必填键已由 schema 检查，旧版文件中尚未出现的可选参数没有对应的 YAML 行。
+        if key not in tree:
+            continue
         path = f"{prefix}.{key}" if prefix else key
-        line, _ = tree.lc.key(key)
-        # 只检查 YAML 解析器识别出的注释，字符串值里的“# 中文”不能冒充说明。
-        comment = tree.ca.items.get(key)
-        token = comment[2] if comment else None
-        if (
-            not token
-            or token.start_mark.line != line
-            or not re.search(r"[\u4e00-\u9fff]", lines[line][token.start_mark.column :])
-        ):
-            raise ConfigError(f"{path}　第 {line + 1} 行需要同行中文注释")
+        _check_note(tree, key, lines, path)
         value = getattr(model, key)
         if isinstance(value, BaseModel):
             _check_comments(tree[key], value, lines, path)
+        elif path == "model.context.prices":
+            # 模型名称可带点，直接用原键查找。价格单位和输入边界均需独立说明。
+            for name, tiers in value.items():
+                group = f"{path}.{name}"
+                _check_note(tree[key], name, lines, group)
+                for index, tier in enumerate(tiers):
+                    _check_comments(tree[key][name][index], tier, lines, f"{group}.{index}")
         elif path == "sources.supplement.requireAll":
             # 六项许可与证据条件具有独立含义，各自的中文说明也需要保留。
             items: CommentedSeq = tree[key]

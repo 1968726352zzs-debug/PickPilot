@@ -82,7 +82,7 @@ class ConfigHistory:
         versions = self.numbers()
         return self.read(versions[-1]) if versions else None
 
-    def restore(self, version: int) -> ProjectConfig:
+    def restore(self, version: int, *, current: ProjectConfig) -> ProjectConfig:
         """回滚前先检查历史文件是否损坏，再按今天的规则校验当时的参数。"""
         entry = self.read(version)
         try:
@@ -93,9 +93,34 @@ class ConfigHistory:
             raise ConfigError(f"配置版本 {version} 的快照内容已变化，无法回滚")
         # 强类型规则和普通配置加载保持一致。快照只保存值，当前 YAML 的说明仍由写入器保留。
         try:
-            return validate_config(json.loads(raw))
+            values = json.loads(raw)
         except (ValueError, RecursionError):
             raise ConfigError(f"配置版本 {version} 的快照格式不正确") from None
+
+        # 旧快照只在内存中兼容，不改历史文件和摘要。缺失的本地策略沿用当前值，
+        # 未记录的价格一律按空价表处理，避免把当前单价与历史币种或价目版本混用。
+        model = values.get("model") if isinstance(values, dict) else None
+        if isinstance(model, dict) and "context" not in model:
+            # 曾经启用的显式缓存也不能随本地策略带回旧版。缺少整组时按隐式模式恢复。
+            model["context"] = current.model.context.model_dump(exclude={"prices", "prompt_cache"})
+            agent = values.get("agent")
+            versions = agent.get("prompt_versions") if isinstance(agent, dict) else None
+            # 旧版空映射代表仅使用直接文本调用。已有任务模板才需要补充汇总提示词，
+            # 且任何已记录的版本（包括非法值）都不得被当前值悄悄替换。
+            if (
+                isinstance(versions, dict)
+                and "context" not in versions
+                and versions.keys() - {"common"}
+            ):
+                version_now = current.agent.prompt_versions.get("context")
+                if version_now is None:
+                    raise ConfigError("回滚旧版任务模板前请配置 agent.prompt_versions.context")
+                versions["context"] = version_now
+        elif isinstance(model, dict) and isinstance(model.get("context"), dict):
+            # 仅补旧版从未定义的本地策略。原有必填项缺失、显式空值和非法值照常校验。
+            for key in ("target_ratio", "pressure_ratio", "recent_tokens"):
+                model["context"].setdefault(key, getattr(current.model.context, key))
+        return validate_config(values)
 
     def publish(
         self,

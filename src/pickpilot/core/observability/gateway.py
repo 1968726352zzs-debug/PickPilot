@@ -14,8 +14,9 @@ from pickpilot.core.config import ProjectConfig
 from pickpilot.core.exceptions import BillingError, TraceError
 from pickpilot.core.tasks.contracts import TaskLease
 
-from .events import append_event
+from .events import ROUTE_FIELDS, append_event, prompt_cache_usage
 from .ledger import CostLedger
+from .privacy import redact_model_role
 from .runtime import RuntimeLog
 from .tracing import current, span
 
@@ -33,10 +34,15 @@ class Call:
     pricing_version: str | None = None
     call_id: UUID = field(default_factory=uuid4)
     parent_call_id: UUID | None = None
+    # 任务名由模型路由的 task_kind 给出，摘要只计算模板文本，不能混入用户变量。
     template_version: str | None = None
+    common_template_version: str | None = None
+    template_digest: str | None = None
     tools: tuple[str, ...] = ()
     evidence_ids: tuple[UUID, ...] = ()
     cached_result: UUID | None = None
+    # 仅允许记录本地决策摘要。原始图片、提示词和供应商明细不得混入这些字段。
+    routing: Mapping[str, object] = field(default_factory=dict, repr=False)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -48,12 +54,24 @@ class CallResult:
     amount: Decimal | None = None
     provider_request_id: str | None = None
     input_tokens: int | None = None
+    cached_input_tokens: int | None = None
+    cache_write_tokens: int | None = None
+    # 仅供展示的缓存费用估算，实付仍只使用供应商回执中的 amount。
+    cache_costs: Mapping[str, Decimal] | None = field(default=None, repr=False)
     output_tokens: int | None = None
     first_token_ms: int | None = None
     status: Literal["succeeded", "empty", "filtered", "truncated", "interrupted"] = "succeeded"
     summary: str | None = None
     reason_code: str | None = None
     evidence_ids: tuple[UUID, ...] = ()
+
+    def __post_init__(self) -> None:
+        # 用量异常只影响统计，不能触发重试或改变实际核账。
+        read, write = prompt_cache_usage(
+            self.input_tokens, self.cached_input_tokens, self.cache_write_tokens
+        )
+        object.__setattr__(self, "cached_input_tokens", read)
+        object.__setattr__(self, "cache_write_tokens", write)
 
 
 @dataclass(frozen=True)
@@ -109,6 +127,20 @@ class CallGateway:
         async def record(
             action: str, status: str, *, body: Mapping[str, Any] | None = None, **details: object
         ) -> None:
+            if action == "response" and call.kind == "model":
+                # 旧提议事件可能先于响应清理。保留响应所属模式，便于单独判断写量是否缺失。
+                details["prompt_cache_mode"] = call.routing.get("prompt_cache_mode")
+            if action == "proposed" and call.kind == "model":
+                # 只在提议事件附带一次，避免重复扩大每条请求和响应日志。
+                details.update({k: v for k, v in call.routing.items() if k in ROUTE_FIELDS})
+                # 本地角色可能恰好叫 analysis。先单独遮盖此标识，避免整条版本和路由
+                # 记录被当成模型内部消息，也不放宽实际消息正文的脱敏规则。
+                role = details.get("role")
+                if isinstance(role, str):
+                    details["role"] = redact_model_role(role)
+                if call.template_version is not None:
+                    details["common_template_version"] = call.common_template_version
+                    details["template_digest"] = call.template_digest
             async with self.sessions.begin() as session:
                 await append_event(
                     session,
@@ -210,6 +242,15 @@ class CallGateway:
                     elapsed_ms=int((monotonic() - started) * 1000),
                 )
                 raise
+            # 正数表示供应商报告的输入比估算多。没有真实用量时保持缺失，不能用 0 推算。
+            estimated = call.routing.get("estimated_input_tokens")
+            delta = (
+                result.input_tokens - estimated
+                if call.kind == "model"
+                and type(estimated) is int
+                and type(result.input_tokens) is int
+                else None
+            )
             key = "response" if call.kind == "model" else "result"
             await record(
                 "response",
@@ -218,6 +259,17 @@ class CallGateway:
                 amount=receipt.amount,
                 result_id=receipt.result_ref,
                 input_tokens=result.input_tokens,
+                input_token_delta=delta,
+                # 供应商缓存仅描述输入用量，与整次结果复用的 cache_hit 分开记录。
+                **(
+                    {
+                        "cached_input_tokens": result.cached_input_tokens,
+                        "cache_write_tokens": result.cache_write_tokens,
+                        "cache_costs": result.cache_costs,
+                    }
+                    if call.kind == "model"
+                    else {}
+                ),
                 output_tokens=result.output_tokens,
                 evidence_ids=result.evidence_ids,
                 reason_code=result.reason_code,

@@ -43,3 +43,15 @@ class TraceError(PickPilotError):
 
 class BillingError(PickPilotError):
     """调用预算或回执存在问题，必须在继续付费前核对账本。"""
+
+
+class ModelError(PickPilotError):
+    """模型输入或上游响应异常。不得在消息中包含提示词、密钥或供应商错误原文。"""
+
+
+class PromptError(ModelError):
+    """模板或变量不符合约定。应修正输入后再请求，避免无意义的自动重试。"""
+
+
+class ContextError(ModelError):
+    """资料无法在预算内安全处理，或中途没有取得完整摘要。不得假装已完成全部分析。"""

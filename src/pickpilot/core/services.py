@@ -16,6 +16,7 @@ from pickpilot.core.config.loader import PROJECT_ROOT
 from pickpilot.core.database.engine import open_database
 from pickpilot.core.database.transaction import UnitOfWork, transaction
 from pickpilot.core.exceptions import CacheError, ConfigError, StorageError, TraceError
+from pickpilot.core.llm import ModelService, Tokenizers
 from pickpilot.core.observability.archive import Archive
 from pickpilot.core.observability.events import cleanup_events
 from pickpilot.core.observability.gateway import CallGateway
@@ -35,6 +36,7 @@ class ResearchServices:
         *,
         project_root: Path = PROJECT_ROOT,
         manager: ConfigManager | None = None,
+        tokenizers: Tokenizers | None = None,
     ) -> None:
         self.sessions = sessions
         self.snapshot = snapshot
@@ -83,6 +85,7 @@ class ResearchServices:
         self.archive = Archive(sessions, self._policy, project_root=root)
         self.ledger = CostLedger(sessions, lambda: self._policy().budget)
         self.calls = CallGateway(sessions, self._policy, self.ledger, self.log)
+        self.llm = ModelService(snapshot, self.calls, project_root=root, tokenizers=tokenizers)
 
     def _policy(self) -> ProjectConfig:
         """运行沿用启动时的目录，权限、预算和保留限制每次从已生效配置读取。"""

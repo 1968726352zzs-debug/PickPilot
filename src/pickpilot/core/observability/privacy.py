@@ -84,6 +84,11 @@ def safe_text(value: str) -> str:
     return re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ud800-\udfff]", "", text)
 
 
+def redact_model_role(role: str) -> str:
+    """只处理程序指定的模型角色标识。正文中的同名角色仍按隐藏推理整段过滤。"""
+    return _MASK if role.casefold() in _HIDDEN_TYPES else safe_text(role)
+
+
 def redact(data: object) -> Any:
     """对 JSON 结构递归生成独立副本；不改业务对象，未知值和过深/循环结构按敏感数据处理。"""
     return _clean(data, ancestors=set())

@@ -45,6 +45,8 @@ class ConfigSnapshot:
         """供后续调研档案使用。对外展示时连本机凭据名称和目录也不需要暴露。"""
         data = self._config.model_dump(mode="json", exclude={"credential_refs"})
         data["runtime"].pop("host")
+        # 百炼域名含业务空间编号。运行档案只需要模型名及参数，无需暴露账号所属空间。
+        data["model"].pop("base_url")
         for key in list(data["storage"]):
             if key.endswith("_dir"):
                 del data["storage"][key]
@@ -154,7 +156,8 @@ class ConfigManager:
         """把历史参数作为一次新修改。旧记录完整保留，版本号始终向前增长。"""
         with self._transaction():
             base = self._base(expected_version)
-            target = self._history.restore(version)
+            # 回滚也可能由新进程发起。兼容旧快照时，沿用锁内已校验的当前文件配置。
+            target = self._history.restore(version, current=base.config)
             return self._commit(base, fields(target), expected_version, restored_from=version)
 
     def _commit(

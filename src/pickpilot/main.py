@@ -45,6 +45,10 @@ def _build_parser() -> argparse.ArgumentParser:
         metavar="当前版本号",
         help="填写查看历史时确认的当前版本号，版本变化时停止回滚",
     )
+    prompt = commands.add_parser("prompt", help="离线检查提示词版本和变量")
+    prompt.set_defaults(action="prompt")
+    prompt.add_argument("operation", choices=("check",), help="检查所有任务及角色覆盖")
+
     db = commands.add_parser("db", help="数据库连接检查、迁移和 SQL 预览")
     db.set_defaults(action="database")
     db.add_argument(
@@ -132,6 +136,19 @@ def main(argv: Sequence[str] | None = None, *, manager: ConfigManager | None = N
             from pickpilot.core.database.cli import database_command
 
             asyncio.run(database_command(args.operation, manager))
+        elif args.action == "prompt":
+            # 只读项目模板，检查时不启动调研、不连接数据库、不读取凭据。
+            from pickpilot.core.llm import PromptRegistry
+
+            versions = manager.check().agent.prompt_versions
+            registry = PromptRegistry(versions, project_root=manager.path.parent.parent)
+            fields = registry.check()
+            print(f"公共模板 {versions['common']}")
+            if "context" in versions:
+                print(f"上下文模板 {versions['context']}")
+            for name, variables in fields.items():
+                print(f"{name}  {versions[name]}  {', '.join(variables)}")
+            print("提示词检查通过")
         elif args.action == "trace":
             from pickpilot.core.observability.cli import trace_command
 

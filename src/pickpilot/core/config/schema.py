@@ -6,6 +6,7 @@ Pydantic v2 中，写成「类型 | None」且不提供默认值，表示键必�
 
 import logging
 import re
+from itertools import pairwise
 from typing import Annotated, Literal
 
 from pydantic import (
@@ -86,18 +87,249 @@ class RuntimeConfig(_ConfigSection):
         return value
 
 
+# 请求带有真实凭据，只接受北京地域的百炼兼容接口。完整匹配也会拒绝 URL 用户信息、
+# 相似域名、查询参数和额外路径，避免配置误填时把密钥发送到其他站点。
+_BAILIAN_URL = re.compile(
+    r"https://(?:dashscope\.aliyuncs\.com|[a-z0-9][a-z0-9-]{0,61}[a-z0-9]\.cn-beijing\.maas\.aliyuncs\.com)"
+    r"/compatible-mode/v1"
+)
+
+
+Effort = Literal["off", "low", "high", "xhigh"]
+
+
+class TaskEfforts(_ConfigSection):
+    """只接受项目定义的任务种类。对应 YAML 的每一项都可以单独编辑和回滚。"""
+
+    general: Effort
+    user_intent: Effort
+    planning: Effort
+    product_extraction: Effort
+    review_analysis: Effort
+    price_analysis: Effort
+    image_analysis: Effort
+    video_frames: Effort
+    evidence_conflict: Effort
+    buying_advice: Effort
+    report_polish: Effort
+
+
+class EffortProfile(_ConfigSection):
+    """开启思考时，推理和公开回答共用单次输出上限。"""
+
+    max_tokens: Count
+    timeout_seconds: PositiveNumber
+
+
+def valid_route_name(value: str) -> bool:
+    # 角色和模型名会进入调研档案。角色支持中文，但不得携带密钥、路径或任意提示词。
+    return bool(re.fullmatch(r"[\w][\w.-]{0,63}", value) and not _SECRET_FORMAT.search(value))
+
+
+class RoutingConfig(_ConfigSection):
+    tasks: TaskEfforts
+    low: EffortProfile
+    high: EffortProfile
+    xhigh: EffortProfile
+    max_images: Count
+    max_image_bytes: Count
+    max_total_bytes: Count
+    unavailable_models: list[Text]
+
+    @field_validator("unavailable_models")
+    @classmethod
+    def check_unavailable(cls, names: list[str]) -> list[str]:
+        if not all(valid_route_name(name) for name in names):
+            raise PydanticCustomError("config_rule", "停用列表只能包含模型标识")
+        return names
+
+
+def _valid_model_name(value: str) -> bool:
+    # 模型名会出现在配置快照和价表中，两处都不允许网址、空白或密钥。
+    return bool(
+        re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]*", value) and not _SECRET_FORMAT.search(value)
+    )
+
+
+class PriceTier(_ConfigSection):
+    """单次输入量决定整次调用的输入和输出单价，币种和版本由 budget 统一管理。"""
+
+    up_to: Count = Field(description="本档输入 Token 上限，包含边界，须为递增的正整数。")
+    input_per_million: PositiveNumber = Field(description="每百万输入 Token 的单价，须大于 0。")
+    output_per_million: PositiveNumber = Field(description="每百万输出 Token 的单价，须大于 0。")
+    # 读取和写入分别定价。缺价表示尚未核实，不能以 0、普通输入价或其他档位的值代替。
+    implicit_read_per_million: PositiveNumber | None = Field(
+        default=None,
+        description="每百万隐式缓存读取 Token 的单价，须大于 0 且不高于普通输入价，未知填 null。",
+    )
+    cache_read_per_million: PositiveNumber | None = Field(
+        default=None, description="每百万显式缓存读取 Token 的单价，须大于 0，未知填 null。"
+    )
+    cache_write_5m_per_million: PositiveNumber | None = Field(
+        default=None, description="每百万显式缓存写入 Token 的 5 分钟单价，须大于 0，未知填 null。"
+    )
+    cache_write_1h_per_million: PositiveNumber | None = Field(
+        default=None, description="每百万显式缓存写入 Token 的 1 小时单价，须大于 0，未知填 null。"
+    )
+
+    @field_validator("implicit_read_per_million")
+    @classmethod
+    def check_implicit_rate(cls, value: float | None, info: ValidationInfo) -> float | None:
+        # 隐式缓存按普通输入单价预留，命中后不能比未命中更贵。显式读写另算预留上限。
+        regular = info.data.get("input_per_million")
+        if value is not None and regular is not None and value > regular:
+            raise PydanticCustomError("config_rule", "隐式缓存读取单价不能高于 input_per_million")
+        return value
+
+
+def _check_price_tiers(tiers: list[PriceTier]) -> list[PriceTier]:
+    # 自动计价按最大可用输入估算上界。若高档单价回落，短输入反而可能比估算值更贵。
+    for lower, upper in pairwise(tiers):
+        if upper.up_to <= lower.up_to:
+            raise PydanticCustomError("config_rule", "同一模型的 up_to 必须严格递增")
+    # 每种费率独立比较。跳过未定价的档位，但保留上次已知值，防止隔档降价绕过检查。
+    for name in PriceTier.model_fields:
+        if not name.endswith("_per_million"):
+            continue
+        previous: float | None = None
+        for tier in tiers:
+            rate = getattr(tier, name)
+            if rate is None:
+                continue
+            if previous is not None and rate < previous:
+                raise PydanticCustomError("config_rule", f"同一模型各档 {name} 不得递减")
+            previous = rate
+    return tiers
+
+
+PriceTiers = Annotated[list[PriceTier], Field(min_length=1), AfterValidator(_check_price_tiers)]
+Ratio = Annotated[Number, Field(gt=0, lt=1)]
+
+
+class PromptCacheConfig(_ConfigSection):
+    """模型前缀缓存策略只决定候选方案，实际调用仍须检查预算和授权。"""
+
+    mode: Literal["implicit", "explicit", "auto"] = Field(
+        default="auto",
+        description="implicit 用隐式缓存，explicit 申请显式缓存，auto 按复用成本选择。",
+    )
+    ttl: Literal["5m", "1h"] = Field(
+        default="5m", description="显式缓存有效期，5m 表示 5 分钟，1h 表示 1 小时。"
+    )
+    min_prefix_tokens: Annotated[Count, Field(ge=1024)] = Field(
+        default=1024, description="稳定前缀的最小 Token 数，至少 1024。"
+    )
+    min_reuses: Count = Field(default=1, description="预计后续复用次数的门槛，须为正整数。")
+    wait_seconds: NonNegativeNumber = Field(
+        default=3.0, description="并发请求等待同一前缀创建的最长秒数，0 不等待。"
+    )
+    max_entries: Count = Field(default=128, description="本地前缀登记表的记录数上限，须为正整数。")
+
+
+class ContextConfig(_ConfigSection):
+    """本地保护值单独维护，不能把这些估算写成供应商实际报告的用量。"""
+
+    reserve_tokens: ZeroOrMore
+    image_tokens: Count
+    max_calls: Count
+    # 兼容仅含上述三项的旧 YAML。新增字段的说明也用于首次保存旧配置时补齐同行注释。
+    target_ratio: Ratio = Field(
+        default=0.60, description="可用输入预算的目标占比，须大于 0 且小于 pressure_ratio。"
+    )
+    pressure_ratio: Ratio = Field(
+        default=0.80,
+        validate_default=True,
+        description="进入高压力区的输入占比，须大于 target_ratio 且小于 1。",
+    )
+    recent_tokens: ZeroOrMore | None = Field(
+        default=None,
+        description="近期消息的保护额度，单位 Token。null 按剩余预算选择，0 不额外保护。",
+    )
+    # 旧配置、旧快照从未选择过显式写入。缺整个分组时继续只用隐式缓存。
+    prompt_cache: PromptCacheConfig = Field(
+        default_factory=lambda: PromptCacheConfig(mode="implicit"),
+        description="模型前缀缓存策略，配置不代表付费授权。",
+    )
+    prices: dict[Text, PriceTiers] = Field(
+        default_factory=dict,
+        description="各模型按输入 Token 上限升序定价，单价不得递减。空映射表示由调用方提供费用估算。",
+    )
+
+    @field_validator("pressure_ratio")
+    @classmethod
+    def check_pressure(cls, value: float, info: ValidationInfo) -> float:
+        # 即使只显式调大目标占比，也要和缺省压力阈值比较。
+        target = info.data.get("target_ratio")
+        if target is not None and value <= target:
+            raise PydanticCustomError("config_rule", "压力阈值必须大于 model.context.target_ratio")
+        return value
+
+    @field_validator("prices", mode="before")
+    @classmethod
+    def check_price_keys(cls, value: object) -> object:
+        # 先检查动态键，避免嵌套档位的校验错误把不安全的模型名拼到字段路径里。
+        if isinstance(value, dict) and not all(
+            isinstance(name, str) and _valid_model_name(name) for name in value
+        ):
+            raise PydanticCustomError("config_rule", "价表键只能填写百炼模型标识")
+        return value
+
+
 class ModelConfig(_ConfigSection):
+    base_url: Text | None = Field(repr=False)
     text: Text | None
     vision: Text | None
     speech: Text | None
     role_overrides: dict[Text, Text]
     fallback_order: list[Text]
-    # 不同模型的温度范围不同，未选择实际模型时只能校验数值类型和有限性。
-    temperature: Number | None
+    # 百炼兼容接口的通用温度区间，0 表示明确设置，null 则让模型使用自身默认值。
+    temperature: Annotated[Number, Field(ge=0, lt=2)] | None
     max_tokens: Count | None
     context_tokens: Count | None
+    context: ContextConfig
     timeout_seconds: PositiveNumber | None
     vision_timeout_seconds: PositiveNumber | None
+    routing: RoutingConfig
+
+    @field_validator("base_url")
+    @classmethod
+    def check_bailian_url(cls, value: str | None) -> str | None:
+        if value is not None and not _BAILIAN_URL.fullmatch(value):
+            raise PydanticCustomError("config_rule", "请填写百炼北京地域的 HTTPS 兼容接口根地址")
+        return value
+
+    @field_validator("text", "vision")
+    @classmethod
+    def check_model_name(cls, value: str | None) -> str | None:
+        if value is not None and not _valid_model_name(value):
+            raise PydanticCustomError("config_rule", "请填写百炼模型标识，不能包含空白、网址或密钥")
+        return value
+
+    @field_validator("role_overrides")
+    @classmethod
+    def check_roles(cls, roles: dict[str, str]) -> dict[str, str]:
+        if not all(valid_route_name(s) for pair in roles.items() for s in pair):
+            raise PydanticCustomError("config_rule", "角色与模型只允许填写简短标识")
+        return roles
+
+    @field_validator("fallback_order")
+    @classmethod
+    def check_fallback(cls, names: list[str]) -> list[str]:
+        if len(set(names)) != len(names) or not all(valid_route_name(s) for s in names):
+            raise PydanticCustomError("config_rule", "备用列表需要填写不重复的模型标识")
+        return names
+
+
+def valid_prompt_version(key: str, version: str) -> bool:
+    """只允许内置任务和数字版本。角色仅用于匹配配置，不参与拼接文件路径。"""
+    if not isinstance(key, str) or not isinstance(version, str):
+        return False
+    if not re.fullmatch(r"v[1-9][0-9]*", version):
+        return False
+    if key in ("common", "context"):
+        return True
+    task, separator, role = key.partition("@")
+    return task in TaskEfforts.model_fields and (not separator or valid_route_name(role))
 
 
 class AgentConfig(_ConfigSection):
@@ -111,6 +343,16 @@ class AgentConfig(_ConfigSection):
     tool_timeout_seconds: PositiveNumber | None
     output_repair_attempts: ZeroOrMore | None
     mcp_services: list[Text]
+
+    @field_validator("prompt_versions")
+    @classmethod
+    def check_prompt_versions(cls, versions: dict[str, str]) -> dict[str, str]:
+        # 旧配置的空映射仍允许直接发送文本。使用模板时必须明确指定所用版本。
+        if not all(valid_prompt_version(k, v) for k, v in versions.items()):
+            raise PydanticCustomError(
+                "config_rule", "提示词键须为 common、context、任务名或任务名@角色，版本须形如 v1"
+            )
+        return versions
 
     @field_validator("tool_timeout_seconds")
     @classmethod

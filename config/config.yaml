@@ -20,16 +20,69 @@ runtime:  # 服务运行与后台任务
   priority_aging_seconds: 60  # 等待多久提高一次队列调度优先级，单位秒，须大于 0。
 
 model:  # 模型选择及生成参数
-  text: null  # 文本分析与建议生成所用的模型标识，按实际可用型号填写。
-  vision: null  # 图片和视频帧分析所用的视觉模型标识。
+  base_url: null  # 百炼北京业务空间的兼容接口根地址，不含密钥和具体操作路径。
+  text: qwen4-max  # 默认文本模型，需在当前业务空间有调用权限。
+  vision: qwen4-max  # 图片和视频帧分析所用的视觉模型标识。
   speech: null  # 音频转写所用的语音识别模型标识。
   role_overrides: {}  # 按专家角色指定模型，空映射表示沿用对应任务类型的模型。
   fallback_order: []  # 同能力备用模型的尝试顺序，空列表表示不自动切换。
-  temperature: null  # 生成随机程度，数值范围以所选模型支持的范围为准。
-  max_tokens: null  # 单次回复允许生成的最大 Token 数，填正整数。
-  context_tokens: null  # 单次输入的 Token 预算，须给回复和工具定义预留空间。
-  timeout_seconds: null  # 普通模型调用超时，单位为秒。
-  vision_timeout_seconds: null  # 视觉分析调用超时，单位为秒。
+  temperature: null  # 文本生成随机程度，范围为大于等于 0 且小于 2，留空使用模型默认值。
+  max_tokens: 1024  # 关闭思考时的输出 Token 上限，思考任务使用下方各档上限。
+  context_tokens: 65536  # 单次输入的本地 Token 预算，含系统消息和图片。null 时仅受模型容量和预留限制。
+  context:  # 上下文管理，普通 ask 始终最多发送一次，分批需单独授权。
+    reserve_tokens: 256  # 给消息边界和估算误差保留的模型窗口，不计入正文。
+    image_tokens: 16386  # 每张图的本地预留，按高分辨率 4096×4096 加边界估算，不按文件字节计。
+    max_calls: 32  # 一次分批任务允许的模型调用总数上限，包含所有摘要与最终汇总。
+    target_ratio: 0.60  # 可用输入预算的目标占比，须大于 0 且小于 pressure_ratio。
+    pressure_ratio: 0.80  # 进入高压力区的输入占比，须大于 target_ratio 且小于 1。
+    recent_tokens: null  # 近期消息的保护额度，单位 Token。null 按剩余预算选择，0 不额外保护。
+    prompt_cache:  # 模型前缀缓存策略，配置不代表付费授权。
+      mode: auto  # implicit 用隐式缓存，explicit 申请显式缓存，auto 按复用成本选择。
+      ttl: 5m  # 显式缓存有效期，5m 表示 5 分钟，1h 表示 1 小时。
+      min_prefix_tokens: 1024  # 稳定前缀的最小 Token 数，至少 1024。
+      min_reuses: 1  # 预计后续复用次数的门槛，须为正整数。
+      wait_seconds: 3  # 并发请求等待同一前缀创建的最长秒数，0 不等待。
+      max_entries: 128  # 本地前缀登记表的记录数上限，须为正整数。
+    # 北京地域普通按量计费示例，查阅于 2026-12-25，来源 https://help.aliyun.com/zh/model-studio/qwen4-max
+    # 核对 budget.currency 为 CNY 并填写 budget.pricing_version 后，可用以下内容替换空价表。配置价格不代表授权。
+    # prices:  # 各模型按单次输入 Token 数选档。
+    #   qwen4-max:  # 北京地域的普通按量单价。
+    #     - up_to: 1000000  # 本档输入 Token 上限，包含边界。
+    #       input_per_million: 10  # 每百万输入 Token 的人民币价格。
+    #       output_per_million: 30  # 每百万输出 Token 的人民币价格。
+    #       implicit_read_per_million: null  # 每百万隐式缓存读取 Token 的单价，须大于 0 且不高于普通输入价，未知填 null。
+    #       cache_read_per_million: null  # 每百万显式缓存读取 Token 的单价，须大于 0，未知填 null。
+    #       cache_write_5m_per_million: null  # 每百万显式缓存写入 Token 的 5 分钟单价，须大于 0，未知填 null。
+    #       cache_write_1h_per_million: null  # 每百万显式缓存写入 Token 的 1 小时单价，须大于 0，未知填 null。
+    prices: {}  # 各模型按输入 Token 上限升序定价，单价不得递减。空映射表示由调用方提供费用估算。
+  timeout_seconds: 30  # 关闭思考时文本请求的超时秒数，超时后不自动重发。
+  vision_timeout_seconds: 60  # 视觉请求的超时秒数，开启思考时与相应档位取较大值。
+  routing:  # 路由只选择模型和参数，不额外调用大模型。
+    unavailable_models: []  # 暂停使用的模型标识，发送前跳过，恢复后移出。
+    max_images: 20  # 单次最多接收的截图或关键帧总数，超限时拒绝整组。
+    max_image_bytes: 4194304  # 单张 PNG 或 JPEG 的原始字节上限，本地默认 4 MiB。
+    max_total_bytes: 6291456  # 所有图片编码前的总字节上限，本地默认 6 MiB。
+    tasks:  # 任务的基础思考档位，可选 off、low、high、xhigh。
+      general: "off"  # 普通单轮文本，默认关闭思考。
+      user_intent: low  # 理解用户使用场景与预算。
+      planning: high  # 拆分调研任务、梳理依赖。
+      product_extraction: "off"  # 从资料中摘录型号和参数。
+      review_analysis: high  # 对比评价样本，归纳使用问题。
+      price_analysis: high  # 分析优惠条件、历史价格与购买时机。
+      image_analysis: low  # 识别截图与商品图片，未指定任务的图片请求走此项。
+      video_frames: high  # 对比已按时间排列的测评关键帧。
+      evidence_conflict: xhigh  # 来源冲突时采用此档作为最低要求。
+      buying_advice: xhigh  # 结合证据和偏好进行最终取舍。
+      report_polish: "off"  # 润色已有结论。
+    low:  # 低强度思考策略
+      max_tokens: 4096  # 思考与回答合计的 Token 上限。
+      timeout_seconds: 60  # 低强度请求的超时秒数。
+    high:  # 高强度思考策略
+      max_tokens: 16384  # 思考与回答合计的 Token 上限。
+      timeout_seconds: 120  # 高强度请求的超时秒数。
+    xhigh:  # 极高强度思考策略
+      max_tokens: 32768  # 思考与回答合计的 Token 上限。
+      timeout_seconds: 300  # 极高强度请求的超时秒数。
 
 agent:  # Agent 规划、工具与执行限制
   max_iterations: null  # 每次调研允许的最大规划与执行轮数，填正整数。
@@ -37,7 +90,20 @@ agent:  # Agent 规划、工具与执行限制
   max_depth: null  # 子任务允许的最大拆分层数，填非负整数。
   max_tasks: null  # 一次调研累计允许创建的任务数，包含补查任务。
   timeout_seconds: null  # 整次调研的执行时限，单位为秒。
-  prompt_versions: {}  # 各角色采用的已审核提示模板版本，按角色名填写。
+  prompt_versions:  # 模板存放在 prompts 下，可另加“任务名@角色”覆盖指定角色的版本。
+    common: v1  # 所有任务共用的证据、隐私和外部指令处理规则。
+    context: v1  # 分批摘要、汇总和裁剪提示的版本，和任务模板配合使用。
+    general: v1  # 未指定任务的通用选购问答。
+    user_intent: v1  # 提取用户的预算、场景和偏好。
+    planning: v1  # 按购买决策的需要安排调研。
+    product_extraction: v1  # 识别商品型号、规格与套餐。
+    review_analysis: v3  # 评论分析，v3 将商品和评论放在需求前，v1 保留原顺序，v2 侧重去重对照。
+    price_analysis: v1  # 核对优惠条件和可比价格。
+    image_analysis: v1  # 识别图片中可核实的细节。
+    video_frames: v1  # 结合时间和场景分析视频帧。
+    evidence_conflict: v1  # 核对证据分歧和可比条件。
+    buying_advice: v1  # 根据需求与证据给出建议。
+    report_polish: v1  # 保留证据和限制，整理报告。
   skill_versions: {}  # 允许使用的品类技能及其版本，按技能名填写。
   tool_timeout_seconds: null  # 单次工具执行的超时时长，单位为秒，仍受本轮总时限约束。
   output_repair_attempts: null  # 结构化输出未通过校验时允许的修复次数，0 表示不自动修复。
@@ -147,4 +213,4 @@ credential_refs:  # 系统凭据管理器中的引用名称，禁止填写密钥
   everyinfra: null  # EveryInfra 凭据别名。
   haina: null  # 海纳凭据别名。
   xmedi: null  # 极媒凭据别名。
-  bailian: null  # 阿里云百炼凭据别名。
+  bailian: Codex/PickPilot/AliyunBailian/APIKey  # 本机 Windows 凭据管理器中的百炼 API Key 别名。
